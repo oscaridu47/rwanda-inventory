@@ -2,6 +2,7 @@
 
 import {
   FormEvent,
+  useCallback,
   useEffect,
   useMemo,
   useState,
@@ -20,6 +21,11 @@ import {
 } from "@/app/lib/permissions";
 
 import { supabase } from "@/app/lib/supabase";
+import {
+  createClientIdempotencyKey,
+  fetchBusinessProducts,
+  fetchBusinessSaleItems,
+} from "@/app/lib/secure-queries";
 
 type ExpenseCategory =
   | "Other"
@@ -63,10 +69,33 @@ type DatabaseSale = {
 type DatabaseSaleItem = {
   id: string;
   sale_id: string;
+  product_id: string | null;
   product_name: string;
   quantity: number | string;
-  buying_price: number | string;
+  unit: string | null;
+  unit_price: number | string | null;
+  buying_price: number | string | null;
   total_price: number | string;
+};
+
+type DatabaseProductRef = {
+  id: string;
+  unit: string | null;
+  package_unit: string | null;
+  units_per_package: number | string | null;
+  buying_price: number | string | null;
+};
+
+type DatabasePackagingConfig = {
+  product_id: string;
+  base_unit: string;
+  factors: unknown;
+};
+
+type PackagingConfig = {
+  productId: string;
+  baseUnit: string;
+  factors: Record<string, number>;
 };
 
 const categories: ExpenseCategory[] = [
@@ -108,6 +137,189 @@ function mapExpense(
     createdAt:
       row.created_at,
   };
+}
+
+function normalizePackagingFactors(
+  value: unknown,
+): Record<string, number> {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value)
+  ) {
+    return {};
+  }
+
+  const result: Record<
+    string,
+    number
+  > = {};
+
+  for (const [
+    key,
+    rawValue,
+  ] of Object.entries(
+    value as Record<
+      string,
+      unknown
+    >,
+  )) {
+    const numericValue =
+      Number(rawValue);
+
+    if (
+      Number.isFinite(
+        numericValue,
+      ) &&
+      numericValue > 0
+    ) {
+      result[key] =
+        numericValue;
+    }
+  }
+
+  return result;
+}
+
+function resolveSaleItemFactor(
+  productId: string | null,
+  unit: string | null,
+  productsById: Record<
+    string,
+    DatabaseProductRef
+  >,
+  packagingMap: Record<
+    string,
+    PackagingConfig
+  >,
+): number {
+  if (!productId || !unit) {
+    return 1;
+  }
+
+  const product =
+    productsById[productId];
+
+  if (
+    product &&
+    product.unit &&
+    unit === product.unit
+  ) {
+    return 1;
+  }
+
+  const config =
+    packagingMap[productId];
+
+  if (config) {
+    if (unit === config.baseUnit) {
+      return 1;
+    }
+
+    const factor =
+      config.factors[unit];
+
+    if (
+      Number.isFinite(factor) &&
+      factor > 0
+    ) {
+      return factor;
+    }
+  }
+
+  if (
+    product &&
+    product.package_unit &&
+    unit === product.package_unit
+  ) {
+    const pkgFactor = Number(
+      product.units_per_package ?? 1,
+    );
+
+    if (
+      Number.isFinite(pkgFactor) &&
+      pkgFactor > 0
+    ) {
+      return pkgFactor;
+    }
+  }
+
+  return 1;
+}
+
+function computeSaleItemCost(
+  item: DatabaseSaleItem,
+  productsById: Record<
+    string,
+    DatabaseProductRef
+  >,
+  packagingMap: Record<
+    string,
+    PackagingConfig
+  >,
+): number {
+  const quantity = Number(
+    item.quantity || 0,
+  );
+  const rawBuyingPrice = Number(
+    item.buying_price || 0,
+  );
+  const unitPrice = Number(
+    item.unit_price || 0,
+  );
+
+  const factor =
+    resolveSaleItemFactor(
+      item.product_id,
+      item.unit,
+      productsById,
+      packagingMap,
+    );
+
+  const baseQuantity =
+    quantity * factor;
+
+  if (
+    factor <= 1 ||
+    rawBuyingPrice <= 0
+  ) {
+    return rawBuyingPrice * quantity;
+  }
+
+  const product = item.product_id
+    ? productsById[item.product_id]
+    : undefined;
+  const productBaseBuyingPrice =
+    product
+      ? Number(
+          product.buying_price || 0,
+        )
+      : 0;
+
+  const alreadyScaledAtPackageLevel =
+    productBaseBuyingPrice > 0 &&
+    Math.abs(
+      rawBuyingPrice -
+        productBaseBuyingPrice * factor,
+    ) < 0.01 &&
+    Math.abs(
+      rawBuyingPrice -
+        productBaseBuyingPrice,
+    ) >= 0.01;
+
+  const isBaseUnitBuyingPrice =
+    !alreadyScaledAtPackageLevel &&
+    ((productBaseBuyingPrice > 0 &&
+      Math.abs(
+        rawBuyingPrice -
+          productBaseBuyingPrice,
+      ) < 0.01) ||
+      unitPrice >=
+        rawBuyingPrice * factor * 0.5);
+
+  return isBaseUnitBuyingPrice
+    ? rawBuyingPrice * baseQuantity
+    : rawBuyingPrice * quantity;
 }
 
 function SummaryCard({
@@ -243,7 +455,7 @@ function ExpensesContent() {
     [user],
   );
 
-  async function loadData() {
+  const loadData = useCallback(async () => {
     setError("");
 
     try {
@@ -385,8 +597,8 @@ function ExpensesContent() {
         /*
          * Sale items contain a snapshot of the
          * buying price, so COGS should use that
-         * snapshot instead of the product's
-         * current buying price.
+         * snapshot combined with unit conversion
+         * factors for packaged units.
          */
         if (sales.length > 0) {
           const saleIds =
@@ -394,28 +606,111 @@ function ExpensesContent() {
               (sale) => sale.id,
             );
 
-          const {
-            data: itemRows,
-            error: itemError,
-          } =
-            await supabase
-              .from("sale_items")
+          const [
+            saleItemRows,
+            productRows,
+            packagingResult,
+          ] = await Promise.all([
+            fetchBusinessSaleItems(
+              currentUser.businessId,
+              saleIds,
+            ),
+            fetchBusinessProducts(
+              currentUser.businessId,
+            ),
+            supabase
+              .from("packaging_configs")
               .select(
-                "id, sale_id, product_name, quantity, buying_price, total_price",
+                "product_id, base_unit, factors",
               )
-              .in(
-                "sale_id",
-                saleIds,
-              );
+              .eq(
+                "business_id",
+                currentUser.businessId,
+              ),
+          ]);
 
-          if (itemError) {
-            throw new Error(
-              itemError.message,
+          const itemsResult = { data: saleItemRows, error: null };
+
+          const productsById: Record<
+            string,
+            DatabaseProductRef
+          > = {};
+
+          for (const row of productRows as unknown as DatabaseProductRef[]) {
+            productsById[row.id] = row;
+          }
+
+          const packagingMap: Record<
+            string,
+            PackagingConfig
+          > = {};
+
+          for (const row of (packagingResult.data ??
+            []) as DatabasePackagingConfig[]) {
+            packagingMap[
+              row.product_id
+            ] = {
+              productId:
+                row.product_id,
+              baseUnit:
+                row.base_unit,
+              factors:
+                normalizePackagingFactors(
+                  row.factors,
+                ),
+            };
+          }
+
+          for (const product of Object.values(
+            productsById,
+          )) {
+            const baseUnit =
+              product.unit ?? "Piece";
+            const existing =
+              packagingMap[product.id];
+            const mergedFactors: Record<
+              string,
+              number
+            > = {
+              ...(existing &&
+              existing.baseUnit ===
+                baseUnit
+                ? existing.factors
+                : {}),
+              [baseUnit]: 1,
+            };
+
+            const pkgFactor = Number(
+              product.units_per_package ??
+                1,
             );
+
+            if (
+              product.package_unit &&
+              product.package_unit !==
+                baseUnit &&
+              Number.isFinite(
+                pkgFactor,
+              ) &&
+              pkgFactor > 1 &&
+              !mergedFactors[
+                product.package_unit
+              ]
+            ) {
+              mergedFactors[
+                product.package_unit
+              ] = pkgFactor;
+            }
+
+            packagingMap[product.id] = {
+              productId: product.id,
+              baseUnit,
+              factors: mergedFactors,
+            };
           }
 
           const items =
-            (itemRows ??
+            (itemsResult.data ??
               []) as DatabaseSaleItem[];
 
           const cost =
@@ -425,12 +720,11 @@ function ExpensesContent() {
                 item,
               ) =>
                 sum +
-                Number(
-                  item.buying_price,
-                ) *
-                  Number(
-                    item.quantity,
-                  ),
+                computeSaleItemCost(
+                  item,
+                  productsById,
+                  packagingMap,
+                ),
               0,
             );
 
@@ -455,11 +749,13 @@ function ExpensesContent() {
     } finally {
       setLoading(false);
     }
-  }
+  }, [canViewSales]);
 
   useEffect(() => {
-    void loadData();
-  }, [canViewSales]);
+    void Promise.resolve().then(
+      () => loadData(),
+    );
+  }, [loadData]);
 
   const totalExpenses =
     useMemo(
@@ -555,6 +851,9 @@ function ExpensesContent() {
 
             p_description:
               cleanDescription,
+
+            p_idempotency_key:
+              createClientIdempotencyKey("expense"),
           },
         );
 

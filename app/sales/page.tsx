@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import {
   FormEvent,
   useEffect,
@@ -14,6 +15,15 @@ import {
   hydrateCurrentUser,
   type User,
 } from "@/app/lib/auth";
+import {
+  canViewFinancialCosts,
+  hasPermission,
+} from "@/app/lib/permissions";
+import {
+  createClientIdempotencyKey,
+  fetchBusinessProducts,
+  fetchBusinessSaleItems,
+} from "@/app/lib/secure-queries";
 
 import { supabase } from "@/app/lib/supabase";
 
@@ -31,6 +41,8 @@ type Product = {
   category: string;
   quantity: number;
   unit: string;
+  packageUnit: string;
+  unitsPerPackage: number;
   buyingPrice: number;
   sellingPrice: number;
 };
@@ -44,11 +56,14 @@ type PackagingConfig = {
 type SaleItem = {
   id: string;
   saleId: string;
+  productId: string | null;
   productName: string;
   quantity: number;
+  baseQuantity: number;
   unit: string;
   unitPrice: number;
   buyingPrice: number;
+  itemCost: number;
   totalPrice: number;
 };
 
@@ -70,7 +85,9 @@ type DatabaseProduct = {
   category: string | null;
   quantity: number | string;
   unit: string;
-  buying_price: number | string;
+  package_unit?: string | null;
+  units_per_package?: number | string | null;
+  buying_price: number | string | null;
   selling_price: number | string;
 };
 
@@ -98,7 +115,7 @@ type DatabaseSaleItem = {
   quantity: number | string;
   unit: string;
   unit_price: number | string;
-  buying_price: number | string;
+  buying_price: number | string | null;
   total_price: number | string;
   created_at: string;
 };
@@ -112,6 +129,10 @@ function formatRwf(value: number) {
 function mapProduct(
   row: DatabaseProduct,
 ): Product {
+  const unitsPerPackage = Number(
+    row.units_per_package ?? 1,
+  );
+
   return {
     id: row.id,
     name: row.name,
@@ -119,6 +140,14 @@ function mapProduct(
     category: row.category ?? "",
     quantity: Number(row.quantity),
     unit: row.unit,
+    packageUnit:
+      row.package_unit ?? row.unit,
+    unitsPerPackage:
+      Number.isFinite(
+        unitsPerPackage,
+      ) && unitsPerPackage > 0
+        ? unitsPerPackage
+        : 1,
     buyingPrice: Number(
       row.buying_price,
     ),
@@ -128,9 +157,159 @@ function mapProduct(
   };
 }
 
+function resolveSaleItemFactor(
+  productId: string | null,
+  unit: string,
+  productsById: Record<string, Product>,
+  packagingMap: Record<
+    string,
+    PackagingConfig
+  >,
+): number {
+  if (!productId) {
+    return 1;
+  }
+
+  const product =
+    productsById[productId];
+
+  if (product && unit === product.unit) {
+    return 1;
+  }
+
+  const config =
+    packagingMap[productId];
+
+  if (config) {
+    if (unit === config.baseUnit) {
+      return 1;
+    }
+
+    const factor =
+      config.factors[unit];
+
+    if (
+      Number.isFinite(factor) &&
+      factor > 0
+    ) {
+      return factor;
+    }
+  }
+
+  if (
+    product &&
+    product.packageUnit &&
+    unit === product.packageUnit &&
+    Number.isFinite(
+      product.unitsPerPackage,
+    ) &&
+    product.unitsPerPackage > 0
+  ) {
+    return Number(
+      product.unitsPerPackage,
+    );
+  }
+
+  return 1;
+}
+
+function computeSaleItemCostAndBuyingPrice(
+  item: DatabaseSaleItem,
+  productsById: Record<string, Product>,
+  packagingMap: Record<
+    string,
+    PackagingConfig
+  >,
+): {
+  baseQuantity: number;
+  effectiveBuyingPricePerSoldUnit: number;
+  itemCost: number;
+} {
+  const quantity = Number(
+    item.quantity || 0,
+  );
+  const rawBuyingPrice = Number(
+    item.buying_price || 0,
+  );
+  const unitPrice = Number(
+    item.unit_price || 0,
+  );
+
+  const factor =
+    resolveSaleItemFactor(
+      item.product_id,
+      item.unit,
+      productsById,
+      packagingMap,
+    );
+
+  const baseQuantity =
+    quantity * factor;
+
+  if (factor <= 1 || rawBuyingPrice <= 0) {
+    return {
+      baseQuantity,
+      effectiveBuyingPricePerSoldUnit:
+        rawBuyingPrice,
+      itemCost:
+        rawBuyingPrice * quantity,
+    };
+  }
+
+  const product = item.product_id
+    ? productsById[item.product_id]
+    : undefined;
+  const productBaseBuyingPrice =
+    product
+      ? Number(product.buyingPrice || 0)
+      : 0;
+
+  const alreadyScaledAtPackageLevel =
+    productBaseBuyingPrice > 0 &&
+    Math.abs(
+      rawBuyingPrice -
+        productBaseBuyingPrice * factor,
+    ) < 0.01 &&
+    Math.abs(
+      rawBuyingPrice -
+        productBaseBuyingPrice,
+    ) >= 0.01;
+
+  const isBaseUnitBuyingPrice =
+    !alreadyScaledAtPackageLevel &&
+    ((productBaseBuyingPrice > 0 &&
+      Math.abs(
+        rawBuyingPrice -
+          productBaseBuyingPrice,
+      ) < 0.01) ||
+      unitPrice >=
+        rawBuyingPrice * factor * 0.5);
+
+  const effectiveBuyingPricePerSoldUnit =
+    isBaseUnitBuyingPrice
+      ? rawBuyingPrice * factor
+      : rawBuyingPrice;
+
+  const itemCost =
+    isBaseUnitBuyingPrice
+      ? rawBuyingPrice * baseQuantity
+      : rawBuyingPrice * quantity;
+
+  return {
+    baseQuantity,
+    effectiveBuyingPricePerSoldUnit,
+    itemCost,
+  };
+}
+
 function mapSale(
   row: DatabaseSale,
   items: DatabaseSaleItem[],
+  productsById: Record<string, Product>,
+  packagingMap: Record<
+    string,
+    PackagingConfig
+  >,
 ): Sale {
   return {
     id: row.id,
@@ -145,25 +324,40 @@ function mapSale(
       row.customer_name,
     createdAt:
       row.created_at,
-    items: items.map((item) => ({
-      id: item.id,
-      saleId: item.sale_id,
-      productName:
-        item.product_name,
-      quantity: Number(
-        item.quantity,
-      ),
-      unit: item.unit,
-      unitPrice: Number(
-        item.unit_price,
-      ),
-      buyingPrice: Number(
-        item.buying_price,
-      ),
-      totalPrice: Number(
-        item.total_price,
-      ),
-    })),
+    items: items.map((item) => {
+      const {
+        baseQuantity,
+        effectiveBuyingPricePerSoldUnit,
+        itemCost,
+      } =
+        computeSaleItemCostAndBuyingPrice(
+          item,
+          productsById,
+          packagingMap,
+        );
+
+      return {
+        id: item.id,
+        saleId: item.sale_id,
+        productId: item.product_id,
+        productName:
+          item.product_name,
+        quantity: Number(
+          item.quantity,
+        ),
+        baseQuantity,
+        unit: item.unit,
+        unitPrice: Number(
+          item.unit_price,
+        ),
+        buyingPrice:
+          effectiveBuyingPricePerSoldUnit,
+        itemCost,
+        totalPrice: Number(
+          item.total_price,
+        ),
+      };
+    }),
   };
 }
 
@@ -371,6 +565,18 @@ function SalesContent() {
   const [success, setSuccess] =
     useState("");
 
+  const canCreateSale = useMemo(
+    () =>
+      user
+        ? hasPermission(
+            user.role,
+            "sales.create",
+            user.permissions,
+          )
+        : false,
+    [user],
+  );
+
   async function loadData() {
     setError("");
 
@@ -430,39 +636,27 @@ function SalesContent() {
         business.status,
       );
 
-      const {
-        data: productRows,
-        error: productError,
-      } = await supabase
-        .from("products")
-        .select(
-          "id, name, barcode, category, quantity, unit, buying_price, selling_price",
-        )
-        .eq(
-          "business_id",
-          currentUser.businessId,
-        )
-        .order("name", {
-          ascending: true,
-        });
-
-      if (productError) {
-        throw new Error(
-          productError.message,
-        );
-      }
-
-      const mappedProducts = (
-        productRows ?? []
-      ).map((row) =>
-        mapProduct(
-          row as DatabaseProduct,
-        ),
+      const productRows = await fetchBusinessProducts(
+        currentUser.businessId,
       );
+
+      const mappedProducts = (productRows as DatabaseProduct[])
+        .map((row) => mapProduct(row))
+        .sort((a, b) => a.name.localeCompare(b.name));
 
       setProducts(
         mappedProducts,
       );
+
+      const productsById: Record<
+        string,
+        Product
+      > = {};
+
+      for (const product of mappedProducts) {
+        productsById[product.id] =
+          product;
+      }
 
       /*
        * Load the new packaging
@@ -505,6 +699,54 @@ function SalesContent() {
           config.productId
         ] = config;
       });
+
+      /*
+       * Fallback to product.package_unit and
+       * product.units_per_package when a product
+       * does not yet have a packaging_configs row
+       * or when its package unit is missing from factors.
+       */
+      for (const product of mappedProducts) {
+        const existing =
+          packagingMap[product.id];
+
+        const mergedFactors: Record<
+          string,
+          number
+        > = {
+          ...(existing &&
+          existing.baseUnit ===
+            product.unit
+            ? existing.factors
+            : {}),
+          [product.unit]: 1,
+        };
+
+        if (
+          product.packageUnit &&
+          product.packageUnit !==
+            product.unit &&
+          Number.isFinite(
+            product.unitsPerPackage,
+          ) &&
+          product.unitsPerPackage > 1 &&
+          !mergedFactors[
+            product.packageUnit
+          ]
+        ) {
+          mergedFactors[
+            product.packageUnit
+          ] = Number(
+            product.unitsPerPackage,
+          );
+        }
+
+        packagingMap[product.id] = {
+          productId: product.id,
+          baseUnit: product.unit,
+          factors: mergedFactors,
+        };
+      }
 
       setPackagingConfigs(
         packagingMap,
@@ -549,24 +791,10 @@ function SalesContent() {
           (sale) => sale.id,
         );
 
-      const {
-        data: itemRows,
-        error: itemError,
-      } = await supabase
-        .from("sale_items")
-        .select(
-          "id, sale_id, product_id, product_name, quantity, unit, unit_price, buying_price, total_price, created_at",
-        )
-        .in(
-          "sale_id",
-          saleIds,
-        );
-
-      if (itemError) {
-        throw new Error(
-          itemError.message,
-        );
-      }
+      const itemRows = await fetchBusinessSaleItems(
+        currentUser.businessId,
+        saleIds,
+      );
 
       const typedItems =
         (itemRows ?? []) as DatabaseSaleItem[];
@@ -580,6 +808,8 @@ function SalesContent() {
                 item.sale_id ===
                 sale.id,
             ),
+            productsById,
+            packagingMap,
           ),
         ),
       );
@@ -595,7 +825,9 @@ function SalesContent() {
   }
 
   useEffect(() => {
-    void loadData();
+    void Promise.resolve().then(
+      () => loadData(),
+    );
   }, []);
 
   const selectedProduct =
@@ -695,23 +927,41 @@ function SalesContent() {
       }
 
       if (
-        !selectedPackaging ||
-        selectedPackaging.baseUnit !==
+        selectedPackaging &&
+        selectedPackaging.baseUnit ===
           selectedProduct.unit
       ) {
-        return 1;
+        const factor =
+          selectedPackaging.factors[
+            selectedUnit
+          ];
+
+        if (
+          Number.isFinite(
+            factor,
+          ) &&
+          factor > 0
+        ) {
+          return factor;
+        }
       }
 
-      const factor =
-        selectedPackaging.factors[
-          selectedUnit
-        ];
+      if (
+        selectedProduct.packageUnit &&
+        selectedUnit ===
+          selectedProduct.packageUnit &&
+        Number.isFinite(
+          selectedProduct.unitsPerPackage,
+        ) &&
+        selectedProduct.unitsPerPackage >
+          0
+      ) {
+        return Number(
+          selectedProduct.unitsPerPackage,
+        );
+      }
 
-      return Number.isFinite(
-        factor,
-      ) && factor > 0
-        ? factor
-        : 1;
+      return 1;
     }, [
       selectedProduct,
       selectedUnit,
@@ -781,6 +1031,22 @@ function SalesContent() {
       ? enteredQuantity *
         selectedUnitPrice
       : 0;
+
+  const estimatedCost =
+    selectedProduct &&
+    Number.isFinite(
+      enteredQuantity,
+    ) &&
+    enteredQuantity > 0
+      ? enteredQuantity *
+        selectedConversion *
+        Number(
+          selectedProduct.buyingPrice,
+        )
+      : 0;
+
+  const estimatedProfit =
+    saleTotal - estimatedCost;
 
   function selectProduct(
     product: Product,
@@ -862,6 +1128,13 @@ function SalesContent() {
     if (!user) {
       setError(
         "You are not logged in.",
+      );
+      return;
+    }
+
+    if (!canCreateSale) {
+      setError(
+        "You do not have permission to record sales.",
       );
       return;
     }
@@ -990,11 +1263,11 @@ function SalesContent() {
 
               unit:
                 selectedUnit,
-
-              unit_price:
-                selectedUnitPrice,
             },
           ],
+
+          p_idempotency_key:
+            createClientIdempotencyKey("sale"),
         },
       );
 
@@ -1105,33 +1378,35 @@ function SalesContent() {
           </div>
 
           <div className="flex flex-wrap gap-3">
-            <a
+            <Link
               href="/"
               className="rounded-lg border border-gray-300 bg-white px-5 py-3 font-medium text-gray-900"
             >
               Dashboard
-            </a>
+            </Link>
 
-            <a
-              href="/sales/new"
-              className="rounded-lg bg-black px-5 py-3 font-medium text-white"
-            >
-              New Sale
-            </a>
+            {canCreateSale && (
+              <Link
+                href="/sales/new"
+                className="rounded-lg bg-black px-5 py-3 font-medium text-white"
+              >
+                New Sale
+              </Link>
+            )}
 
-            <a
+            <Link
               href="/products"
               className="rounded-lg bg-white px-5 py-3 font-medium text-gray-900 shadow"
             >
               Products
-            </a>
+            </Link>
 
-            <a
+            <Link
               href="/stock"
               className="rounded-lg bg-white px-5 py-3 font-medium text-gray-900 shadow"
             >
               Stock
-            </a>
+            </Link>
           </div>
         </div>
 
@@ -1185,48 +1460,50 @@ function SalesContent() {
           </div>
         </div>
 
-        <div className="mt-8 rounded-xl bg-white p-6 shadow">
-          <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-            <div>
-              <h2 className="text-xl font-semibold text-gray-900">
-                Barcode Sale
-              </h2>
+        {canCreateSale && (
+          <div className="mt-8 rounded-xl bg-white p-6 shadow">
+            <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+              <div>
+                <h2 className="text-xl font-semibold text-gray-900">
+                  Barcode Sale
+                </h2>
 
-              <p className="mt-1 text-sm text-gray-500">
-                Scan a product barcode to
-                select it automatically.
-              </p>
+                <p className="mt-1 text-sm text-gray-500">
+                  Scan a product barcode to
+                  select it automatically.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setError("");
+                  setSuccess("");
+                  setScannerOpen(true);
+                }}
+                disabled={scannerOpen}
+                className="rounded-lg bg-black px-5 py-3 font-medium text-white disabled:opacity-50"
+              >
+                Scan Barcode
+              </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setError("");
-                setSuccess("");
-                setScannerOpen(true);
-              }}
-              disabled={scannerOpen}
-              className="rounded-lg bg-black px-5 py-3 font-medium text-white disabled:opacity-50"
-            >
-              Scan Barcode
-            </button>
+            {scannerOpen && (
+              <div className="mt-6">
+                <BarcodeScanner
+                  onScan={
+                    handleBarcodeScan
+                  }
+                  onClose={() =>
+                    setScannerOpen(
+                      false,
+                    )
+                  }
+                />
+              </div>
+            )}
           </div>
-
-          {scannerOpen && (
-            <div className="mt-6">
-              <BarcodeScanner
-                onScan={
-                  handleBarcodeScan
-                }
-                onClose={() =>
-                  setScannerOpen(
-                    false,
-                  )
-                }
-              />
-            </div>
-          )}
-        </div>
+        )}
 
         <div className="mt-8 grid gap-6 lg:grid-cols-3">
           <div className="rounded-xl bg-white p-6 shadow">
@@ -1234,12 +1511,22 @@ function SalesContent() {
               Record Sale
             </h2>
 
-            <form
-              onSubmit={
-                handleSubmit
-              }
-              className="mt-6 space-y-4"
-            >
+            {!canCreateSale ? (
+              <div className="mt-6 rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600">
+                <p className="font-semibold text-gray-900">
+                  View-Only Sales Access
+                </p>
+                <p className="mt-1">
+                  Your account has permission to view sales and available stock, but cannot record new sales.
+                </p>
+              </div>
+            ) : (
+              <form
+                onSubmit={
+                  handleSubmit
+                }
+                className="mt-6 space-y-4"
+              >
               <div>
                 <label className="mb-2 block text-sm font-medium text-gray-700">
                   Product
@@ -1527,6 +1814,36 @@ function SalesContent() {
                     RWF
                   </span>
                 </div>
+
+                {selectedProduct &&
+                  user &&
+                  canViewFinancialCosts(
+                    user.role,
+                    user.permissions,
+                  ) &&
+                  Number.isFinite(
+                    enteredQuantity,
+                  ) &&
+                  enteredQuantity >
+                    0 && (
+                    <div className="mt-2 flex justify-between border-t border-gray-200 pt-2 text-xs text-gray-500">
+                      <span>
+                        Est. Cost:{" "}
+                        {formatRwf(
+                          estimatedCost,
+                        )}{" "}
+                        RWF
+                      </span>
+
+                      <span className="font-medium text-green-700">
+                        Est. Profit:{" "}
+                        {formatRwf(
+                          estimatedProfit,
+                        )}{" "}
+                        RWF
+                      </span>
+                    </div>
+                  )}
               </div>
 
               <button
@@ -1541,6 +1858,7 @@ function SalesContent() {
                   : "Record Sale"}
               </button>
             </form>
+            )}
           </div>
 
           <div className="rounded-xl bg-white p-6 shadow lg:col-span-2">
@@ -1589,9 +1907,11 @@ function SalesContent() {
                       Selling Price
                     </th>
 
-                    <th className="px-3 py-3">
-                      Action
-                    </th>
+                    {canCreateSale && (
+                      <th className="px-3 py-3">
+                        Action
+                      </th>
+                    )}
                   </tr>
                 </thead>
 
@@ -1633,19 +1953,21 @@ function SalesContent() {
                           RWF
                         </td>
 
-                        <td className="px-3 py-4">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              selectProduct(
-                                product,
-                              )
-                            }
-                            className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium"
-                          >
-                            Select
-                          </button>
-                        </td>
+                        {canCreateSale && (
+                          <td className="px-3 py-4">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                selectProduct(
+                                  product,
+                                )
+                              }
+                              className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium"
+                            >
+                              Select
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     ),
                   )}
@@ -1654,7 +1976,11 @@ function SalesContent() {
                     0 && (
                     <tr>
                       <td
-                        colSpan={5}
+                        colSpan={
+                          canCreateSale
+                            ? 5
+                            : 4
+                        }
                         className="px-3 py-8 text-center text-gray-500"
                       >
                         No products found.

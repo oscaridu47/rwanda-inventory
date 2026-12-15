@@ -4,6 +4,7 @@ import Link from "next/link";
 
 import {
   FormEvent,
+  useCallback,
   useEffect,
   useMemo,
   useState,
@@ -45,6 +46,46 @@ type MovementType =
   | "received"
   | "adjustment";
 
+async function fetchProductsAndPackaging(): Promise<{
+  savedProducts: StockProduct[];
+  configMap: Record<string, PackagingConfig>;
+}> {
+  const savedProducts =
+    await getStockProducts();
+
+  const configMap: Record<
+    string,
+    PackagingConfig
+  > = {};
+
+  const businessId =
+    getCurrentBusinessId();
+
+  if (businessId) {
+    try {
+      const savedPackagingConfigs =
+        await loadPackagingConfigsFromSupabase(
+          businessId,
+        );
+
+      for (const config of savedPackagingConfigs) {
+        configMap[config.productId] =
+          config;
+      }
+    } catch {
+      return {
+        savedProducts,
+        configMap: {},
+      };
+    }
+  }
+
+  return {
+    savedProducts,
+    configMap,
+  };
+}
+
 function StockContent() {
   const [products, setProducts] =
     useState<StockProduct[]>([]);
@@ -64,7 +105,7 @@ function StockContent() {
   const [quantity, setQuantity] =
     useState("");
 
-  const [selectedUnit, setSelectedUnit] =
+  const [chosenUnit, setChosenUnit] =
     useState<ProductUnit | "">("");
 
   const [reason, setReason] =
@@ -118,44 +159,13 @@ function StockContent() {
         )
       : false;
 
-  async function refreshProducts() {
+  const refreshProducts = useCallback(async () => {
     try {
-      const savedProducts =
-        await getStockProducts();
+      const { savedProducts, configMap } =
+        await fetchProductsAndPackaging();
 
       setProducts(savedProducts);
-
-      const businessId =
-        getCurrentBusinessId();
-
-      if (businessId) {
-        try {
-          const savedPackagingConfigs =
-            await loadPackagingConfigsFromSupabase(
-              businessId,
-            );
-
-          const configMap: Record<
-            string,
-            PackagingConfig
-          > = {};
-
-          for (
-            const config of
-              savedPackagingConfigs
-          ) {
-            configMap[
-              config.productId
-            ] = config;
-          }
-
-          setPackagingConfigs(
-            configMap,
-          );
-        } catch {
-          setPackagingConfigs({});
-        }
-      }
+      setPackagingConfigs(configMap);
 
       setSelectedProductId(
         (currentId) => {
@@ -183,9 +193,9 @@ function StockContent() {
           : "Unable to load stock.",
       );
     }
-  }
+  }, []);
 
-  async function refreshHistory() {
+  const refreshHistory = useCallback(async () => {
     if (!canViewHistory) {
       setMovements([]);
       return;
@@ -211,9 +221,9 @@ function StockContent() {
     } finally {
       setHistoryLoading(false);
     }
-  }
+  }, [canViewHistory]);
 
-  async function refreshData() {
+  const refreshData = useCallback(async () => {
     setError("");
     setLoading(true);
 
@@ -223,10 +233,83 @@ function StockContent() {
     } finally {
       setLoading(false);
     }
-  }
+  }, [refreshProducts, refreshHistory]);
 
   useEffect(() => {
-    void refreshData();
+    let cancelled = false;
+
+    async function loadInitialData() {
+      try {
+        const { savedProducts, configMap } =
+          await fetchProductsAndPackaging();
+
+        if (!cancelled) {
+          setError("");
+          setProducts(savedProducts);
+          setPackagingConfigs(configMap);
+          setSelectedProductId(
+            (currentId) => {
+              if (
+                currentId &&
+                savedProducts.some(
+                  (product) =>
+                    product.id ===
+                    currentId,
+                )
+              ) {
+                return currentId;
+              }
+
+              return (
+                savedProducts[0]?.id ??
+                ""
+              );
+            },
+          );
+        }
+      } catch (loadError) {
+        if (!cancelled) {
+          setError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Unable to load stock.",
+          );
+        }
+      }
+
+      if (!canViewHistory) {
+        if (!cancelled) {
+          setMovements([]);
+          setLoading(false);
+        }
+        return;
+      }
+
+      try {
+        const savedMovements =
+          await getStockMovements();
+
+        if (!cancelled) {
+          setMovements(savedMovements);
+        }
+      } catch (historyError) {
+        if (!cancelled) {
+          setMovements([]);
+
+          setError(
+            historyError instanceof Error
+              ? historyError.message
+              : "Unable to load stock history.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+
+    void loadInitialData();
 
     function handleFocus() {
       void refreshData();
@@ -238,12 +321,13 @@ function StockContent() {
     );
 
     return () => {
+      cancelled = true;
       window.removeEventListener(
         "focus",
         handleFocus,
       );
     };
-  }, []);
+  }, [canViewHistory, refreshData]);
 
   const selectedProduct =
     products.find(
@@ -312,9 +396,7 @@ function StockContent() {
       ];
 
       const packageUnit =
-        getPackageUnit(
-          selectedProduct as any,
-        );
+        getPackageUnit(selectedProduct);
 
       if (
         packageUnit !==
@@ -330,43 +412,40 @@ function StockContent() {
     ]);
 
   /*
-   * Keep the selected unit valid
-   * whenever the product changes.
+   * Derive a valid selected unit for the active product
+   * without resetting state inside an effect.
    */
-  useEffect(() => {
+  const selectedUnit = useMemo<
+    ProductUnit | ""
+  >(() => {
     if (!selectedProduct) {
-      setSelectedUnit("");
-      return;
+      return "";
     }
 
-    const config =
-      packagingConfigs[
-        selectedProduct.id
-      ];
+    if (
+      chosenUnit &&
+      availableUnits.includes(
+        chosenUnit,
+      )
+    ) {
+      return chosenUnit;
+    }
 
     const defaultUnit =
-      config?.baseUnit ??
-      getPackageUnit(
-        selectedProduct as any,
-      );
+      selectedPackagingConfig?.baseUnit ??
+      getPackageUnit(selectedProduct);
 
-    setSelectedUnit(
-      availableUnits.includes(
-        defaultUnit,
-      )
-        ? defaultUnit
-        : availableUnits[0] ??
-            selectedProduct.unit,
-    );
-
-    setQuantity("");
-    setError("");
-    setSuccess("");
+    return availableUnits.includes(
+      defaultUnit,
+    )
+      ? defaultUnit
+      : (availableUnits[0] ??
+          selectedProduct.unit);
   }, [
-    selectedProductId,
     selectedProduct,
-    packagingConfigs,
+    chosenUnit,
     availableUnits,
+    selectedPackagingConfig,
   ]);
 
   const filteredProducts =
@@ -399,49 +478,55 @@ function StockContent() {
    * Convert the entered quantity
    * into the product's base unit.
    */
-  function calculateBaseQuantity(
-    enteredQuantity: number,
-  ): number {
-    if (!selectedProduct) {
-      throw new Error(
-        "Please select a product.",
-      );
-    }
+  const calculateBaseQuantity =
+    useCallback(
+      (enteredQuantity: number): number => {
+        if (!selectedProduct) {
+          throw new Error(
+            "Please select a product.",
+          );
+        }
 
-    const unit =
-      selectedUnit ||
-      selectedProduct.unit;
+        const unit =
+          selectedUnit ||
+          selectedProduct.unit;
 
-    const absoluteQuantity =
-      Math.abs(enteredQuantity);
+        const absoluteQuantity =
+          Math.abs(enteredQuantity);
 
-    if (selectedPackagingConfig) {
-      return toBaseQuantity(
+        if (selectedPackagingConfig) {
+          return toBaseQuantity(
+            selectedPackagingConfig,
+            absoluteQuantity,
+            unit,
+          );
+        }
+
+        /*
+         * Backward-compatible fallback
+         * for products without a saved
+         * Packaging Settings configuration.
+         */
+        if (
+          unit !==
+          selectedProduct.unit
+        ) {
+          return (
+            absoluteQuantity *
+            getUnitsPerPackage(
+              selectedProduct,
+            )
+          );
+        }
+
+        return absoluteQuantity;
+      },
+      [
+        selectedProduct,
+        selectedUnit,
         selectedPackagingConfig,
-        absoluteQuantity,
-        unit,
-      );
-    }
-
-    /*
-     * Backward-compatible fallback
-     * for products without a saved
-     * Packaging Settings configuration.
-     */
-    if (
-      unit !==
-      selectedProduct.unit
-    ) {
-      return (
-        absoluteQuantity *
-        getUnitsPerPackage(
-          selectedProduct as any,
-        )
-      );
-    }
-
-    return absoluteQuantity;
-  }
+      ],
+    );
 
   const quantityPreview =
     useMemo(() => {
@@ -502,7 +587,7 @@ function StockContent() {
       quantity,
       selectedUnit,
       movementType,
-      selectedPackagingConfig,
+      calculateBaseQuantity,
     ]);
 
   async function handleSubmit(
@@ -607,7 +692,7 @@ function StockContent() {
     if (newQuantity < 0) {
       setError(
         `This adjustment would make stock negative. Current stock is ${formatProductStock(
-          selectedProduct as any,
+          selectedProduct,
         )}.`,
       );
       return;
@@ -635,7 +720,7 @@ function StockContent() {
 
       setSuccess(
         `${selectedProduct.name} updated successfully. New stock: ${formatProductStock(
-          result.product as any,
+          result.product,
         )}.`,
       );
 
@@ -670,7 +755,7 @@ function StockContent() {
             <p className="mt-2 text-gray-600">
               Receive new stock and make
               stock adjustments using
-              your product's units.
+              your product&apos;s units.
             </p>
           </div>
 
@@ -723,6 +808,7 @@ function StockContent() {
                       event.target.value,
                     );
 
+                    setChosenUnit("");
                     setQuantity("");
                     setError("");
                     setSuccess("");
@@ -767,7 +853,7 @@ function StockContent() {
 
                   <p className="mt-1 text-2xl font-bold text-gray-900">
                     {formatProductStock(
-                      selectedProduct as any,
+                      selectedProduct,
                     )}
                   </p>
 
@@ -867,7 +953,7 @@ function StockContent() {
                       selectedUnit
                     }
                     onChange={(event) => {
-                      setSelectedUnit(
+                      setChosenUnit(
                         event.target
                           .value as ProductUnit,
                       );
@@ -1208,7 +1294,7 @@ function StockContent() {
 
                             <td className="px-3 py-4 font-semibold text-gray-900">
                               {formatProductStock(
-                                product as any,
+                                product,
                               )}
                             </td>
 

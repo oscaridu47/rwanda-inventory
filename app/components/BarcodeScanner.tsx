@@ -17,6 +17,35 @@ type BarcodeScannerProps = {
   onClose?: () => void;
 };
 
+type ExtendedMediaTrackCapabilities =
+  MediaTrackCapabilities & {
+    focusMode?: string[];
+    zoom?: {
+      min?: number;
+      max?: number;
+      step?: number;
+    };
+  };
+
+type ExtendedMediaTrackConstraintSet =
+  MediaTrackConstraintSet & {
+    focusMode?: string;
+    zoom?: number;
+  };
+
+type CameraDiscoveryResult =
+  | {
+      ok: true;
+      cameras: CameraDevice[];
+      selectedCameraId: string;
+      status: string;
+    }
+  | {
+      ok: false;
+      cameras?: CameraDevice[];
+      error: string;
+    };
+
 function isVirtualCamera(label: string) {
   const name = label.toLowerCase();
 
@@ -40,6 +69,114 @@ function isRearCamera(label: string) {
     name.includes("environment") ||
     name.includes("world")
   );
+}
+
+async function discoverCameras(): Promise<CameraDiscoveryResult> {
+  try {
+    if (
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia
+    ) {
+      return {
+        ok: false,
+        error:
+          "Your browser does not support camera access.",
+      };
+    }
+
+    const permissionStream =
+      await navigator.mediaDevices.getUserMedia({
+        video: true,
+        audio: false,
+      });
+
+    permissionStream
+      .getTracks()
+      .forEach((track) => track.stop());
+
+    const devices =
+      await BrowserMultiFormatReader.listVideoInputDevices();
+
+    if (devices.length === 0) {
+      return {
+        ok: false,
+        cameras: [],
+        error:
+          "No camera was found. Connect a camera and try again.",
+      };
+    }
+
+    const physicalCameras = devices.filter(
+      (device) =>
+        !isVirtualCamera(device.label),
+    );
+
+    const usableCameras =
+      physicalCameras.length > 0
+        ? physicalCameras
+        : devices;
+
+    const cameraList: CameraDevice[] =
+      usableCameras.map((device) => ({
+        deviceId: device.deviceId,
+        label:
+          device.label ||
+          `Camera ${device.deviceId.slice(0, 8)}`,
+      }));
+
+    const rearCamera = cameraList.find(
+      (camera) =>
+        isRearCamera(camera.label),
+    );
+
+    const selectedCameraId = rearCamera
+      ? rearCamera.deviceId
+      : cameraList[0].deviceId;
+
+    return {
+      ok: true,
+      cameras: cameraList,
+      selectedCameraId,
+      status: `${cameraList.length} camera${
+        cameraList.length === 1 ? "" : "s"
+      } available.`,
+    };
+  } catch (err) {
+    console.error(
+      "Camera loading error:",
+      err,
+    );
+
+    if (
+      err instanceof DOMException &&
+      err.name === "NotAllowedError"
+    ) {
+      return {
+        ok: false,
+        error:
+          "Camera permission was denied. Allow camera access in Chrome.",
+      };
+    }
+
+    if (
+      err instanceof DOMException &&
+      err.name === "NotFoundError"
+    ) {
+      return {
+        ok: false,
+        error:
+          "No camera could be found.",
+      };
+    }
+
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : "Could not access the camera.",
+    };
+  }
 }
 
 export default function BarcodeScanner({
@@ -99,107 +236,23 @@ export default function BarcodeScanner({
     setError("");
 
     try {
-      if (
-        !navigator.mediaDevices ||
-        !navigator.mediaDevices.getUserMedia
-      ) {
-        setError(
-          "Your browser does not support camera access.",
-        );
+      const result =
+        await discoverCameras();
 
+      if (!result.ok) {
+        if (result.cameras) {
+          setCameras(result.cameras);
+        }
+
+        setError(result.error);
         return;
       }
 
-      const permissionStream =
-        await navigator.mediaDevices.getUserMedia({
-          video: true,
-          audio: false,
-        });
-
-      permissionStream
-        .getTracks()
-        .forEach((track) => track.stop());
-
-      const devices =
-        await BrowserMultiFormatReader.listVideoInputDevices();
-
-      if (devices.length === 0) {
-        setCameras([]);
-
-        setError(
-          "No camera was found. Connect a camera and try again.",
-        );
-
-        return;
-      }
-
-      const physicalCameras = devices.filter(
-        (device) =>
-          !isVirtualCamera(device.label),
+      setCameras(result.cameras);
+      setSelectedCameraId(
+        result.selectedCameraId,
       );
-
-      const usableCameras =
-        physicalCameras.length > 0
-          ? physicalCameras
-          : devices;
-
-      const cameraList: CameraDevice[] =
-        usableCameras.map((device) => ({
-          deviceId: device.deviceId,
-          label:
-            device.label ||
-            `Camera ${device.deviceId.slice(0, 8)}`,
-        }));
-
-      setCameras(cameraList);
-
-      const rearCamera = cameraList.find(
-        (camera) =>
-          isRearCamera(camera.label),
-      );
-
-      if (rearCamera) {
-        setSelectedCameraId(
-          rearCamera.deviceId,
-        );
-      } else {
-        setSelectedCameraId(
-          cameraList[0].deviceId,
-        );
-      }
-
-      setStatus(
-        `${cameraList.length} camera${
-          cameraList.length === 1 ? "" : "s"
-        } available.`,
-      );
-    } catch (err) {
-      console.error(
-        "Camera loading error:",
-        err,
-      );
-
-      if (
-        err instanceof DOMException &&
-        err.name === "NotAllowedError"
-      ) {
-        setError(
-          "Camera permission was denied. Allow camera access in Chrome.",
-        );
-      } else if (
-        err instanceof DOMException &&
-        err.name === "NotFoundError"
-      ) {
-        setError(
-          "No camera could be found.",
-        );
-      } else {
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Could not access the camera.",
-        );
-      }
+      setStatus(result.status);
     } finally {
       setLoading(false);
     }
@@ -234,9 +287,10 @@ export default function BarcodeScanner({
 
     try {
       const capabilities =
-        track.getCapabilities() as any;
+        track.getCapabilities() as ExtendedMediaTrackCapabilities;
 
-      const advanced: any[] = [];
+      const advanced: ExtendedMediaTrackConstraintSet[] =
+        [];
 
       if (
         Array.isArray(
@@ -283,7 +337,7 @@ export default function BarcodeScanner({
         try {
           await track.applyConstraints({
             advanced,
-          } as any);
+          });
         } catch (err) {
           console.log(
             "Optional camera optimization unavailable:",
@@ -309,13 +363,14 @@ export default function BarcodeScanner({
     }
 
     try {
+      const zoomConstraint: ExtendedMediaTrackConstraintSet =
+        {
+          zoom: value,
+        };
+
       await track.applyConstraints({
-        advanced: [
-          {
-            zoom: value,
-          },
-        ],
-      } as any);
+        advanced: [zoomConstraint],
+      });
 
       setZoom(value);
     } catch (err) {
@@ -354,7 +409,7 @@ export default function BarcodeScanner({
 
     try {
       const hints =
-        new Map<DecodeHintType, any>();
+        new Map<DecodeHintType, unknown>();
 
       hints.set(
         DecodeHintType.POSSIBLE_FORMATS,
@@ -605,9 +660,45 @@ export default function BarcodeScanner({
   }
 
   useEffect(() => {
-    loadCameras();
+    let cancelled = false;
+    const videoElement = videoRef.current;
+
+    async function loadInitialCameras() {
+      try {
+        const result =
+          await discoverCameras();
+
+        if (cancelled) {
+          return;
+        }
+
+        if (!result.ok) {
+          if (result.cameras) {
+            setCameras(result.cameras);
+          }
+
+          setError(result.error);
+          return;
+        }
+
+        setCameras(result.cameras);
+        setSelectedCameraId(
+          result.selectedCameraId,
+        );
+        setStatus(result.status);
+        setError("");
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+
+    void loadInitialCameras();
 
     return () => {
+      cancelled = true;
+
       if (controlsRef.current) {
         try {
           controlsRef.current.stop();
@@ -622,9 +713,9 @@ export default function BarcodeScanner({
           });
       }
 
-      if (videoRef.current) {
+      if (videoElement) {
         const stream =
-          videoRef.current.srcObject;
+          videoElement.srcObject;
 
         if (stream instanceof MediaStream) {
           stream
@@ -634,8 +725,8 @@ export default function BarcodeScanner({
             });
         }
 
-        videoRef.current.pause();
-        videoRef.current.srcObject = null;
+        videoElement.pause();
+        videoElement.srcObject = null;
       }
     };
   }, []);

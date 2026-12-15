@@ -38,6 +38,63 @@ type Business = {
   created_at: string;
 };
 
+async function fetchBusinessSettings(): Promise<{
+  user: User;
+  business: Business;
+} | null> {
+  const currentUser = getCurrentUser();
+
+  if (!currentUser) {
+    return null;
+  }
+
+  if (!currentUser.businessId) {
+    throw new Error(
+      "Your account is not connected to a business.",
+    );
+  }
+
+  const {
+    data,
+    error: businessError,
+  } = await supabase
+    .from("businesses")
+    .select(
+      `
+        id,
+        name,
+        status,
+        payment_status,
+        plan,
+        subscription_start_date,
+        subscription_end_date,
+        created_at
+      `,
+    )
+    .eq(
+      "id",
+      currentUser.businessId,
+    )
+    .maybeSingle();
+
+  if (businessError) {
+    throw new Error(
+      businessError.message,
+    );
+  }
+
+  if (!data) {
+    throw new Error(
+      "Your business could not be found.",
+    );
+  }
+
+  return {
+    user: currentUser,
+    business: data as Business,
+  };
+}
+
 function SettingsContent() {
   const [user, setUser] =
     useState<User | null>(null);
@@ -60,84 +117,48 @@ function SettingsContent() {
   const [saving, setSaving] =
     useState(false);
 
-  async function loadBusiness() {
-    setError("");
-
-    try {
-      const currentUser =
-        getCurrentUser();
-
-      if (!currentUser) {
-        setLoading(false);
-        return;
-      }
-
-      if (!currentUser.businessId) {
-        throw new Error(
-          "Your account is not connected to a business.",
-        );
-      }
-
-      setUser(currentUser);
-
-      const {
-        data,
-        error: businessError,
-      } = await supabase
-        .from("businesses")
-        .select(
-          `
-            id,
-            name,
-            status,
-            payment_status,
-            plan,
-            subscription_start_date,
-            subscription_end_date,
-            created_at
-          `,
-        )
-        .eq(
-          "id",
-          currentUser.businessId,
-        )
-        .maybeSingle();
-
-      if (businessError) {
-        throw new Error(
-          businessError.message,
-        );
-      }
-
-      if (!data) {
-        throw new Error(
-          "Your business could not be found.",
-        );
-      }
-
-      const loadedBusiness =
-        data as Business;
-
-      setBusiness(
-        loadedBusiness,
-      );
-
-      setBusinessName(
-        loadedBusiness.name,
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to load business settings.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }
-
   useEffect(() => {
-    void loadBusiness();
+    let cancelled = false;
+
+    async function loadInitialBusiness() {
+      try {
+        const result =
+          await fetchBusinessSettings();
+
+        if (cancelled) {
+          return;
+        }
+
+        if (!result) {
+          return;
+        }
+
+        setUser(result.user);
+        setBusiness(result.business);
+        setBusinessName(
+          result.business.name,
+        );
+        setError("");
+      } catch (err) {
+        if (!cancelled) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Unable to load business settings.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+
+    void loadInitialBusiness();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   async function handleSubmit(
@@ -287,7 +308,7 @@ function SettingsContent() {
             </h1>
 
             <p className="mt-2 text-gray-600">
-              Manage your shop's basic
+              Manage your shop&apos;s basic
               information.
             </p>
           </div>

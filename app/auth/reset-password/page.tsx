@@ -7,6 +7,10 @@ import {
 } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "../../lib/supabase";
+import {
+  MIN_PASSWORD_LENGTH,
+  validateNewPassword,
+} from "../../lib/security/validation";
 
 export default function ResetPasswordPage() {
   const router = useRouter();
@@ -153,10 +157,9 @@ export default function ResetPasswordPage() {
       return;
     }
 
-    if (password.length < 6) {
-      setError(
-        "Your new password must contain at least 6 characters."
-      );
+    const passwordCheck = validateNewPassword(password);
+    if (!passwordCheck.valid) {
+      setError(passwordCheck.error);
       return;
     }
 
@@ -312,7 +315,7 @@ export default function ResetPasswordPage() {
                   autoComplete="new-password"
                   disabled={saving}
                   placeholder="Enter your new password"
-                  minLength={6}
+                  minLength={MIN_PASSWORD_LENGTH}
                   required
                   className="w-full rounded-xl border border-slate-300 px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-slate-500 focus:ring-2 focus:ring-slate-200 disabled:bg-slate-100"
                 />
@@ -338,7 +341,7 @@ export default function ResetPasswordPage() {
                   autoComplete="new-password"
                   disabled={saving}
                   placeholder="Enter the password again"
-                  minLength={6}
+                  minLength={MIN_PASSWORD_LENGTH}
                   required
                   className="w-full rounded-xl border border-slate-300 px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-slate-500 focus:ring-2 focus:ring-slate-200 disabled:bg-slate-100"
                 />

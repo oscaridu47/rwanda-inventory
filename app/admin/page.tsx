@@ -8,7 +8,8 @@ import {
 import { useRouter } from "next/navigation";
 
 import {
-  isPlatformAdmin,
+  logout,
+  resolveCurrentAuthState,
 } from "@/app/lib/auth";
 
 import { supabase } from "@/app/lib/supabase";
@@ -30,37 +31,31 @@ export default function AdminPage() {
 
     async function checkExistingSession() {
       try {
-        const {
-          data: { session },
-        } = await supabase.auth.getSession();
-
-        if (!session) {
-          if (!cancelled) {
-            setCheckingSession(false);
-          }
-
-          return;
-        }
-
-        const platformAdmin =
-          await isPlatformAdmin();
+        const authState =
+          await resolveCurrentAuthState();
 
         if (cancelled) {
           return;
         }
 
-        if (platformAdmin) {
+        if (authState.status === "platform_admin") {
           router.replace("/admin/dashboard");
           return;
         }
 
-        /*
-         * A normal business user is not allowed
-         * to enter the platform-admin area.
-         */
-        await supabase.auth.signOut();
+        if (authState.status === "unauthenticated") {
+          setCheckingSession(false);
+          return;
+        }
 
+        /*
+         * Do not sign out an existing business session
+         * just because the user visited /admin.
+         */
         if (!cancelled) {
+          setError(
+            "Your current account does not have platform administrator access. Sign in with an administrator account or return to your business dashboard.",
+          );
           setCheckingSession(false);
         }
       } catch {
@@ -127,13 +122,13 @@ export default function AdminPage() {
 
       /*
        * Confirm that this authenticated account
-       * is actually the platform administrator.
+       * is recognized as the platform administrator.
        */
-      const platformAdmin =
-        await isPlatformAdmin();
+      const authState =
+        await resolveCurrentAuthState();
 
-      if (!platformAdmin) {
-        await supabase.auth.signOut();
+      if (authState.status !== "platform_admin") {
+        await logout();
 
         throw new Error(
           "This account does not have platform administrator access.",

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import BarcodeScanner from "../components/BarcodeScanner";
 
@@ -27,12 +28,12 @@ export default function BarcodePage() {
             </p>
           </div>
 
-          <a
+          <Link
             href="/"
             className="rounded-lg bg-white px-5 py-3 text-center font-medium text-gray-900 shadow hover:bg-gray-50"
           >
             Dashboard
-          </a>
+          </Link>
         </div>
 
         <div className="mt-8 rounded-xl bg-white p-6 shadow">

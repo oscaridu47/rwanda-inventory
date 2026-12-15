@@ -325,7 +325,7 @@ function SubscriptionContent() {
 
 export default function SubscriptionPage() {
   return (
-    <PermissionGuard permission="settings.manage">
+    <PermissionGuard permission="settings.manage" allowWhenSubscriptionExpired>
       <SubscriptionContent />
     </PermissionGuard>
   );

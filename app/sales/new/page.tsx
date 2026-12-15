@@ -17,6 +17,11 @@ import {
 } from "@/app/lib/auth";
 
 import { supabase } from "@/app/lib/supabase";
+import { canViewFinancialCosts } from "@/app/lib/permissions";
+import {
+  createClientIdempotencyKey,
+  fetchBusinessProducts,
+} from "@/app/lib/secure-queries";
 
 type PaymentMethod =
   | "cash"
@@ -33,6 +38,8 @@ type Product = {
   category: string;
   quantity: number;
   unit: string;
+  packageUnit: string;
+  unitsPerPackage: number;
   buyingPrice: number;
   sellingPrice: number;
 };
@@ -51,7 +58,9 @@ type DatabaseProduct = {
   category: string | null;
   quantity: number | string;
   unit: string;
-  buying_price: number | string;
+  package_unit?: string | null;
+  units_per_package?: number | string | null;
+  buying_price: number | string | null;
   selling_price: number | string;
 };
 
@@ -74,6 +83,10 @@ type CartItem = {
 function mapProduct(
   row: DatabaseProduct,
 ): Product {
+  const unitsPerPackage = Number(
+    row.units_per_package ?? 1,
+  );
+
   return {
     id: row.id,
     businessId: row.business_id,
@@ -82,6 +95,14 @@ function mapProduct(
     category: row.category ?? "",
     quantity: Number(row.quantity),
     unit: row.unit,
+    packageUnit:
+      row.package_unit ?? row.unit,
+    unitsPerPackage:
+      Number.isFinite(
+        unitsPerPackage,
+      ) && unitsPerPackage > 0
+        ? unitsPerPackage
+        : 1,
     buyingPrice: Number(
       row.buying_price,
     ),
@@ -146,6 +167,79 @@ function mapPackagingConfig(
         row.factors,
       ),
   };
+}
+
+function getUnitConversionFactor(
+  product: Product,
+  unit: string,
+  packagingMap: Record<
+    string,
+    PackagingConfig
+  >,
+): number {
+  if (unit === product.unit) {
+    return 1;
+  }
+
+  const config =
+    packagingMap[product.id];
+
+  if (
+    config &&
+    config.baseUnit ===
+      product.unit
+  ) {
+    const factor =
+      config.factors[unit];
+
+    if (
+      Number.isFinite(factor) &&
+      factor > 0
+    ) {
+      return factor;
+    }
+  }
+
+  if (
+    product.packageUnit &&
+    unit === product.packageUnit &&
+    Number.isFinite(
+      product.unitsPerPackage,
+    ) &&
+    product.unitsPerPackage > 0
+  ) {
+    return Number(
+      product.unitsPerPackage,
+    );
+  }
+
+  return 1;
+}
+
+function toBaseQuantity(
+  product: Product,
+  lineQty: number,
+  lineUnit: string,
+  packagingMap: Record<
+    string,
+    PackagingConfig
+  >,
+): number {
+  if (
+    !Number.isFinite(lineQty) ||
+    lineQty <= 0
+  ) {
+    return 0;
+  }
+
+  return (
+    lineQty *
+    getUnitConversionFactor(
+      product,
+      lineUnit,
+      packagingMap,
+    )
+  );
 }
 
 function formatRwf(
@@ -342,33 +436,16 @@ function RecordSaleContent() {
         business.status,
       );
 
-      const {
-        data: productRows,
-        error: productError,
-      } = await supabase
-        .from("products")
-        .select(
-          "id, business_id, name, barcode, category, quantity, unit, buying_price, selling_price",
-        )
-        .eq(
-          "business_id",
-          currentUser.businessId,
-        )
-        .order("name", {
-          ascending: true,
-        });
+      const productRows = await fetchBusinessProducts(
+        currentUser.businessId,
+      );
 
-      if (productError) {
-        throw new Error(
-          productError.message,
-        );
-      }
+      const mappedProducts = (productRows as DatabaseProduct[])
+        .map(mapProduct)
+        .sort((a, b) => a.name.localeCompare(b.name));
 
       setProducts(
-        (
-          (productRows ??
-            []) as DatabaseProduct[]
-        ).map(mapProduct),
+        mappedProducts,
       );
 
       /*
@@ -413,6 +490,54 @@ function RecordSaleContent() {
         ] = config;
       });
 
+      /*
+       * Fallback to product.package_unit and
+       * product.units_per_package when a product
+       * does not yet have a packaging_configs row
+       * or when its package unit is missing from factors.
+       */
+      for (const product of mappedProducts) {
+        const existing =
+          packagingMap[product.id];
+
+        const mergedFactors: Record<
+          string,
+          number
+        > = {
+          ...(existing &&
+          existing.baseUnit ===
+            product.unit
+            ? existing.factors
+            : {}),
+          [product.unit]: 1,
+        };
+
+        if (
+          product.packageUnit &&
+          product.packageUnit !==
+            product.unit &&
+          Number.isFinite(
+            product.unitsPerPackage,
+          ) &&
+          product.unitsPerPackage > 1 &&
+          !mergedFactors[
+            product.packageUnit
+          ]
+        ) {
+          mergedFactors[
+            product.packageUnit
+          ] = Number(
+            product.unitsPerPackage,
+          );
+        }
+
+        packagingMap[product.id] = {
+          productId: product.id,
+          baseUnit: product.unit,
+          factors: mergedFactors,
+        };
+      }
+
       setPackagingConfigs(
         packagingMap,
       );
@@ -428,7 +553,9 @@ function RecordSaleContent() {
   }
 
   useEffect(() => {
-    void loadData();
+    void Promise.resolve().then(
+      () => loadData(),
+    );
   }, []);
 
   const selectedProduct =
@@ -529,35 +656,15 @@ function RecordSaleContent() {
         return 1;
       }
 
-      if (
-        selectedUnit ===
-        selectedProduct.unit
-      ) {
-        return 1;
-      }
-
-      if (
-        !selectedPackaging ||
-        selectedPackaging.baseUnit !==
-          selectedProduct.unit
-      ) {
-        return 1;
-      }
-
-      const factor =
-        selectedPackaging.factors[
-          selectedUnit
-        ];
-
-      return Number.isFinite(
-        factor,
-      ) && factor > 0
-        ? factor
-        : 1;
+      return getUnitConversionFactor(
+        selectedProduct,
+        selectedUnit,
+        packagingConfigs,
+      );
     }, [
       selectedProduct,
       selectedUnit,
-      selectedPackaging,
+      packagingConfigs,
     ]);
 
   /*
@@ -585,12 +692,6 @@ function RecordSaleContent() {
   const selectedUnitPrice =
     selectedProduct
       ? selectedProduct.sellingPrice *
-        selectedConversion
-      : 0;
-
-  const selectedBuyingPrice =
-    selectedProduct
-      ? selectedProduct.buyingPrice *
         selectedConversion
       : 0;
 
@@ -659,6 +760,197 @@ function RecordSaleContent() {
     setMessage("");
   }
 
+  function addProductToCart(
+    product: Product,
+    unitToUse: string,
+    requestedQuantity: number,
+  ): boolean {
+    if (
+      !Number.isFinite(
+        requestedQuantity,
+      ) ||
+      requestedQuantity <= 0
+    ) {
+      setError(
+        "Please enter a valid quantity greater than zero.",
+      );
+      return false;
+    }
+
+    if (
+      !unitAllowsFraction(
+        unitToUse,
+      ) &&
+      !Number.isInteger(
+        requestedQuantity,
+      )
+    ) {
+      setError(
+        `${unitToUse} must be sold as a whole number.`,
+      );
+      return false;
+    }
+
+    const existingItem =
+      cart.find(
+        (item) =>
+          item.productId ===
+            product.id &&
+          item.unit ===
+            unitToUse,
+      );
+
+    const newQuantity =
+      existingItem
+        ? existingItem.quantity +
+          requestedQuantity
+        : requestedQuantity;
+
+    const alreadyInCartBaseQty =
+      cart
+        .filter(
+          (item) =>
+            item.productId ===
+            product.id,
+        )
+        .reduce(
+          (sum, item) =>
+            sum +
+            toBaseQuantity(
+              product,
+              item.quantity,
+              item.unit,
+              packagingConfigs,
+            ),
+          0,
+        );
+
+    const otherUnitsBaseQty =
+      cart
+        .filter(
+          (item) =>
+            item.productId ===
+              product.id &&
+            item.unit !==
+              unitToUse,
+        )
+        .reduce(
+          (sum, item) =>
+            sum +
+            toBaseQuantity(
+              product,
+              item.quantity,
+              item.unit,
+              packagingConfigs,
+            ),
+          0,
+        );
+
+    const newLineBaseQty =
+      toBaseQuantity(
+        product,
+        newQuantity,
+        unitToUse,
+        packagingConfigs,
+      );
+
+    const totalBaseQtyForProduct =
+      otherUnitsBaseQty +
+      newLineBaseQty;
+
+    const availableBaseStock =
+      Number(product.quantity);
+
+    if (
+      totalBaseQtyForProduct >
+      availableBaseStock
+    ) {
+      const conversion =
+        getUnitConversionFactor(
+          product,
+          unitToUse,
+          packagingConfigs,
+        );
+      const remainingBase =
+        Math.max(
+          0,
+          availableBaseStock -
+            alreadyInCartBaseQty,
+        );
+      const remainingInSelectedUnit =
+        remainingBase /
+        conversion;
+
+      setError(
+        `Insufficient stock for ${product.name}. Available: ${formatQuantity(
+          availableBaseStock,
+        )} ${product.unit} (${formatQuantity(
+          alreadyInCartBaseQty,
+        )} ${product.unit} already in cart; ${formatQuantity(
+          remainingInSelectedUnit,
+        )} ${unitToUse} remaining).`,
+      );
+      return false;
+    }
+
+    const conversion =
+      getUnitConversionFactor(
+        product,
+        unitToUse,
+        packagingConfigs,
+      );
+
+    const unitPrice =
+      product.sellingPrice *
+      conversion;
+
+    const buyingPrice =
+      product.buyingPrice *
+      conversion;
+
+    const newItem: CartItem = {
+      productId:
+        product.id,
+
+      productName:
+        product.name,
+
+      quantity:
+        newQuantity,
+
+      unit:
+        unitToUse,
+
+      unitPrice,
+
+      buyingPrice,
+
+      total:
+        newQuantity *
+        unitPrice,
+    };
+
+    if (existingItem) {
+      setCart(
+        cart.map((item) =>
+          item.productId ===
+            product.id &&
+          item.unit ===
+            unitToUse
+            ? newItem
+            : item,
+        ),
+      );
+    } else {
+      setCart([
+        ...cart,
+        newItem,
+      ]);
+    }
+
+    return true;
+  }
+
   function addToCart() {
     setError("");
     setMessage("");
@@ -724,73 +1016,15 @@ function RecordSaleContent() {
       return;
     }
 
-    const existingItem =
-      cart.find(
-        (item) =>
-          item.productId ===
-            selectedProduct.id &&
-          item.unit ===
-            selectedUnit,
-      );
-
-    const newQuantity =
-      existingItem
-        ? existingItem.quantity +
-          requestedQuantity
-        : requestedQuantity;
-
-    if (
-      newQuantity >
-      availableSaleQuantity
-    ) {
-      setError(
-        `Only ${formatQuantity(
-          availableSaleQuantity,
-        )} ${selectedUnit} of ${selectedProduct.name} is available.`,
-      );
-      return;
-    }
-
-    const newItem: CartItem = {
-      productId:
-        selectedProduct.id,
-
-      productName:
-        selectedProduct.name,
-
-      quantity:
-        newQuantity,
-
-      unit:
+    const added =
+      addProductToCart(
+        selectedProduct,
         selectedUnit,
-
-      unitPrice:
-        selectedUnitPrice,
-
-      buyingPrice:
-        selectedBuyingPrice,
-
-      total:
-        newQuantity *
-        selectedUnitPrice,
-    };
-
-    if (existingItem) {
-      setCart(
-        cart.map((item) =>
-          item.productId ===
-            selectedProduct.id &&
-          item.unit ===
-            selectedUnit
-            ? newItem
-            : item,
-        ),
+        requestedQuantity,
       );
-    } else {
-      setCart([
-        ...cart,
-        newItem,
-      ]);
+
+    if (!added) {
+      return;
     }
 
     setSelectedProductId("");
@@ -815,6 +1049,18 @@ function RecordSaleContent() {
       return;
     }
 
+    if (
+      !unitAllowsFraction(unit) &&
+      !Number.isInteger(
+        newQuantity,
+      )
+    ) {
+      setError(
+        `${unit} must be sold as a whole number.`,
+      );
+      return;
+    }
+
     const product =
       products.find(
         (item) =>
@@ -825,44 +1071,70 @@ function RecordSaleContent() {
       return;
     }
 
-    const config =
-      packagingConfigs[
-        product.id
-      ];
+    const conversion =
+      getUnitConversionFactor(
+        product,
+        unit,
+        packagingConfigs,
+      );
 
-    let conversion = 1;
+    const otherCartBaseQty =
+      cart
+        .filter(
+          (item) =>
+            item.productId ===
+              product.id &&
+            item.unit !== unit,
+        )
+        .reduce(
+          (sum, item) =>
+            sum +
+            toBaseQuantity(
+              product,
+              item.quantity,
+              item.unit,
+              packagingConfigs,
+            ),
+          0,
+        );
+
+    const newLineBaseQty =
+      toBaseQuantity(
+        product,
+        newQuantity,
+        unit,
+        packagingConfigs,
+      );
+
+    const totalBaseQtyForProduct =
+      otherCartBaseQty +
+      newLineBaseQty;
+
+    const availableBaseStock =
+      Number(product.quantity);
 
     if (
-      unit !== product.unit &&
-      config &&
-      config.baseUnit ===
-        product.unit
+      totalBaseQtyForProduct >
+      availableBaseStock
     ) {
-      const factor =
-        config.factors[unit];
+      const remainingBase =
+        Math.max(
+          0,
+          availableBaseStock -
+            otherCartBaseQty,
+        );
+      const maxInUnit =
+        remainingBase /
+        conversion;
 
-      if (
-        Number.isFinite(
-          factor,
-        ) &&
-        factor > 0
-      ) {
-        conversion = factor;
-      }
-    }
-
-    const available =
-      product.quantity /
-      conversion;
-
-    if (
-      newQuantity >
-      available
-    ) {
       setError(
-        `Only ${formatQuantity(
-          available,
-        )} ${unit} of ${product.name} is available.`,
+        `Insufficient stock for ${product.name}. Available: ${formatQuantity(
+          availableBaseStock,
+        )} ${product.unit} (${formatQuantity(
+          otherCartBaseQty,
+        )} ${product.unit} already in cart; max ${formatQuantity(
+          maxInUnit,
+        )} ${unit}).`,
       );
       return;
     }
@@ -1011,9 +1283,6 @@ function RecordSaleContent() {
 
           unit:
             item.unit,
-
-          unit_price:
-            item.unitPrice,
         }),
       );
 
@@ -1034,6 +1303,9 @@ function RecordSaleContent() {
             null,
 
           p_items: items,
+
+          p_idempotency_key:
+            createClientIdempotencyKey("sale"),
         },
       );
 
@@ -1385,16 +1657,22 @@ function RecordSaleContent() {
                   </p>
                 )}
 
-                <p className="mt-2 text-sm text-gray-500">
-                  Base buying price:{" "}
-                  {formatRwf(
-                    selectedProduct.buyingPrice,
-                  )}{" "}
-                  RWF /{" "}
-                  {
-                    selectedProduct.unit
-                  }
-                </p>
+                {user &&
+                  canViewFinancialCosts(
+                    user.role,
+                    user.permissions,
+                  ) && (
+                    <p className="mt-2 text-sm text-gray-500">
+                      Base buying price:{" "}
+                      {formatRwf(
+                        selectedProduct.buyingPrice,
+                      )}{" "}
+                      RWF /{" "}
+                      {
+                        selectedProduct.unit
+                      }
+                    </p>
+                  )}
               </div>
             )}
 
@@ -1650,31 +1928,39 @@ function RecordSaleContent() {
                   </span>
                 </div>
 
-                <div className="mt-3 flex justify-between text-sm">
-                  <span className="text-gray-500">
-                    Cost
-                  </span>
+                {user &&
+                  canViewFinancialCosts(
+                    user.role,
+                    user.permissions,
+                  ) && (
+                    <>
+                      <div className="mt-3 flex justify-between text-sm">
+                        <span className="text-gray-500">
+                          Cost
+                        </span>
 
-                  <span className="font-medium">
-                    {formatRwf(
-                      totalCost,
-                    )}{" "}
-                    RWF
-                  </span>
-                </div>
+                        <span className="font-medium">
+                          {formatRwf(
+                            totalCost,
+                          )}{" "}
+                          RWF
+                        </span>
+                      </div>
 
-                <div className="mt-3 flex justify-between text-sm">
-                  <span className="text-gray-500">
-                    Gross Profit
-                  </span>
+                      <div className="mt-3 flex justify-between text-sm">
+                        <span className="text-gray-500">
+                          Gross Profit
+                        </span>
 
-                  <span className="font-semibold text-green-700">
-                    {formatRwf(
-                      totalProfit,
-                    )}{" "}
-                    RWF
-                  </span>
-                </div>
+                        <span className="font-semibold text-green-700">
+                          {formatRwf(
+                            totalProfit,
+                          )}{" "}
+                          RWF
+                        </span>
+                      </div>
+                    </>
+                  )}
 
                 <div className="mt-4 flex justify-between border-t pt-4">
                   <span className="text-lg font-semibold">

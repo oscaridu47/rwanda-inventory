@@ -1,4 +1,5 @@
 export type AppRole =
+  | "admin"
   | "owner"
   | "manager"
   | "staff"
@@ -36,6 +37,28 @@ export type Permission =
  */
 
 const ROLE_PERMISSIONS: Record<AppRole, Permission[]> = {
+  admin: [
+    "dashboard.view",
+    "products.view",
+    "products.create",
+    "products.edit",
+    "products.delete",
+    "stock.view",
+    "stock.receive",
+    "stock.adjust",
+    "stock.history",
+    "sales.view",
+    "sales.create",
+    "sales.history",
+    "reports.view",
+    "expenses.view",
+    "expenses.create",
+    "expenses.delete",
+    "accounts.view",
+    "accounts.create",
+    "accounts.manage",
+    "settings.manage",
+  ],
   owner: [
     "dashboard.view",
 
@@ -161,6 +184,23 @@ export function hasPermission(
 }
 
 /*
+ * Mirrors private.can_view_buying_price() in PostgreSQL:
+ * Owners and members explicitly granted reports.view, products.edit,
+ * or products.create may view wholesale buying prices and profit figures.
+ */
+export function canViewFinancialCosts(
+  role: AppRole,
+  customPermissions?: Permission[],
+): boolean {
+  return (
+    role === "owner" ||
+    hasPermission(role, "reports.view", customPermissions) ||
+    hasPermission(role, "products.edit", customPermissions) ||
+    hasPermission(role, "products.create", customPermissions)
+  );
+}
+
+/*
  * Check whether the employee has at least
  * one of the requested permissions.
  */
@@ -276,6 +316,10 @@ export function getAllPermissions(): Permission[] {
 export function getRoleName(
   role: AppRole,
 ): string {
+  if (role === "admin") {
+    return "Platform Administrator";
+  }
+
   if (role === "owner") {
     return "Owner";
   }

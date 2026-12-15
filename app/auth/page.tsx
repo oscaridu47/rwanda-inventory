@@ -1,4 +1,3 @@
-
 "use client";
 
 import {
@@ -9,13 +8,40 @@ import {
 import { useRouter } from "next/navigation";
 
 import {
-  hydrateCurrentUser,
-  isPlatformAdmin,
+  logout,
+  resolveCurrentAuthState,
 } from "../lib/auth";
 
 import { supabase } from "../lib/supabase";
+import {
+  MIN_PASSWORD_LENGTH,
+  validateNewPassword,
+} from "../lib/security/validation";
 
 type AuthMode = "signin" | "signup";
+
+function getSafeNextPath(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  const raw = new URLSearchParams(window.location.search).get("next");
+  if (!raw) {
+    return null;
+  }
+
+  const trimmed = raw.trim();
+  if (
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("\\") ||
+    trimmed.startsWith("/auth")
+  ) {
+    return null;
+  }
+
+  return trimmed;
+}
 
 export default function AuthPage() {
   const router = useRouter();
@@ -35,7 +61,7 @@ export default function AuthPage() {
   const [success, setSuccess] = useState("");
 
   async function checkPlatformAdminWithRetry(
-    attempts = 4,
+    attempts = 3,
   ): Promise<boolean> {
     for (
       let attempt = 1;
@@ -51,18 +77,23 @@ export default function AuthPage() {
           return false;
         }
 
-        const platformAdmin = await isPlatformAdmin();
+        const {
+          data: isAdminData,
+          error: rpcError,
+        } = await supabase.rpc(
+          "is_current_platform_admin",
+        );
 
-        if (platformAdmin) {
-          return true;
+        if (!rpcError) {
+          return isAdminData === true;
         }
       } catch {
-        // Retry below.
+        // Retry below on transient RPC error.
       }
 
       if (attempt < attempts) {
         await new Promise((resolve) =>
-          setTimeout(resolve, 500),
+          setTimeout(resolve, 350),
         );
       }
     }
@@ -87,31 +118,86 @@ export default function AuthPage() {
           return;
         }
 
-        const platformAdmin =
-          await checkPlatformAdminWithRetry();
-
-        if (platformAdmin) {
-          if (!cancelled) {
-            router.replace("/admin/dashboard");
-          }
-
-          return;
-        }
-
-        const user = await hydrateCurrentUser();
+        const authState =
+          await resolveCurrentAuthState();
 
         if (cancelled) {
           return;
         }
 
-        if (user) {
-          router.replace("/");
+        if (authState.status === "platform_admin") {
+          if (!cancelled) {
+            router.replace("/admin/dashboard");
+          }
           return;
         }
 
-        // Keep the authenticated session so the owner
-        // can complete business registration.
-        router.replace("/register");
+        const safeNext = getSafeNextPath();
+
+        if (authState.status === "subscription_expired") {
+          router.replace(
+            safeNext?.startsWith("/marketplace")
+              ? safeNext
+              : "/subscription",
+          );
+          return;
+        }
+
+        if (
+          authState.status === "authenticated" ||
+          authState.status === "pending_approval" ||
+          authState.status === "rejected" ||
+          authState.status === "suspended" ||
+          (authState.status === "error" &&
+            authState.user)
+        ) {
+          router.replace(
+            authState.status === "authenticated" && safeNext
+              ? safeNext
+              : "/",
+          );
+          return;
+        }
+
+        if (
+          authState.status === "needs_onboarding"
+        ) {
+          if (safeNext?.startsWith("/marketplace")) {
+            router.replace(safeNext);
+            return;
+          }
+
+          // Keep the authenticated session so the new owner
+          // can complete business registration.
+          router.replace("/register");
+          return;
+        }
+
+        if (
+          authState.status ===
+          "inactive_membership"
+        ) {
+          await logout();
+          if (!cancelled) {
+            setError(
+              authState.message ??
+                "Your user account has been deactivated. Please contact your business administrator.",
+            );
+            setCheckingSession(false);
+          }
+          return;
+        }
+
+        if (authState.status === "error") {
+          setError(
+            authState.message ??
+              "Unable to verify your business account right now. Please check your connection and try signing in again.",
+          );
+          setCheckingSession(false);
+          return;
+        }
+
+        setCheckingSession(false);
       } catch (err) {
         if (!cancelled) {
           setError(
@@ -184,10 +270,13 @@ export default function AuthPage() {
         );
       }
 
-      const platformAdmin =
-        await checkPlatformAdminWithRetry(5);
+      const authState =
+        await resolveCurrentAuthState();
 
-      if (platformAdmin) {
+      if (
+        authState.status === "platform_admin" ||
+        (await checkPlatformAdminWithRetry(2))
+      ) {
         setSuccess("Admin login successful. Redirecting...");
 
         await new Promise((resolve) =>
@@ -198,10 +287,44 @@ export default function AuthPage() {
         return;
       }
 
-      const user = await hydrateCurrentUser();
+      const safeNext = getSafeNextPath();
 
-      if (user) {
+      if (
+        authState.status === "authenticated" ||
+        (authState.status === "error" &&
+          authState.user)
+      ) {
         setSuccess("Login successful. Redirecting...");
+
+        await new Promise((resolve) =>
+          setTimeout(resolve, 150),
+        );
+
+        router.replace(
+          authState.status === "authenticated" && safeNext
+            ? safeNext
+            : "/",
+        );
+        return;
+      }
+
+      if (authState.status === "subscription_expired") {
+        setSuccess("Login successful. Redirecting to subscription status...");
+
+        await new Promise((resolve) =>
+          setTimeout(resolve, 150),
+        );
+
+        router.replace(
+          safeNext?.startsWith("/marketplace")
+            ? safeNext
+            : "/subscription",
+        );
+        return;
+      }
+
+      if (authState.status === "pending_approval") {
+        setSuccess("Login successful. Checking approval status...");
 
         await new Promise((resolve) =>
           setTimeout(resolve, 150),
@@ -211,15 +334,75 @@ export default function AuthPage() {
         return;
       }
 
-      setSuccess(
-        "Your account is authenticated. Continue with business registration.",
-      );
+      if (authState.status === "rejected") {
+        setSuccess("Login successful. Checking registration status...");
 
-      await new Promise((resolve) =>
-        setTimeout(resolve, 150),
-      );
+        await new Promise((resolve) =>
+          setTimeout(resolve, 150),
+        );
 
-      router.replace("/register");
+        router.replace("/");
+        return;
+      }
+
+      if (authState.status === "suspended") {
+        setSuccess("Login successful. Checking account status...");
+
+        await new Promise((resolve) =>
+          setTimeout(resolve, 150),
+        );
+
+        router.replace("/");
+        return;
+      }
+
+      if (
+        authState.status ===
+        "inactive_membership"
+      ) {
+        await logout();
+        throw new Error(
+          authState.message ??
+            "Your user account has been deactivated. Please contact your business administrator.",
+        );
+      }
+
+      if (authState.status === "error") {
+        throw new Error(
+          authState.message ??
+            "Signed in, but could not load your business account due to a temporary error. Please try again.",
+        );
+      }
+
+      if (
+        authState.status === "needs_onboarding"
+      ) {
+        if (safeNext?.startsWith("/marketplace")) {
+          setSuccess("Login successful. Returning to Marketplace...");
+
+          await new Promise((resolve) =>
+            setTimeout(resolve, 150),
+          );
+
+          router.replace(safeNext);
+          return;
+        }
+
+        setSuccess(
+          "Your account is authenticated. Continue with business registration.",
+        );
+
+        await new Promise((resolve) =>
+          setTimeout(resolve, 150),
+        );
+
+        router.replace("/register");
+        return;
+      }
+
+      throw new Error(
+        "Unable to verify your login session. Please try again.",
+      );
     } catch (err) {
       setError(
         err instanceof Error
@@ -260,10 +443,9 @@ export default function AuthPage() {
       return;
     }
 
-    if (password.length < 6) {
-      setError(
-        "Your password must contain at least 6 characters.",
-      );
+    const passwordCheck = validateNewPassword(password);
+    if (!passwordCheck.valid) {
+      setError(passwordCheck.error);
       return;
     }
 
@@ -307,9 +489,44 @@ export default function AuthPage() {
       }
 
       /*
-       * If Supabase returns a session, continue to
-       * business registration.
+       * If Supabase returns a session, check if this user
+       * already has an active business membership before
+       * redirecting to business registration.
        */
+      const authState =
+        await resolveCurrentAuthState();
+
+      const safeNext = getSafeNextPath();
+
+      if (authState.status === "subscription_expired") {
+        setSuccess("Account verified. Redirecting to subscription status...");
+        router.replace("/subscription");
+        return;
+      }
+
+      if (
+        authState.status === "authenticated" ||
+        authState.status === "pending_approval" ||
+        authState.status === "rejected" ||
+        authState.status === "suspended"
+      ) {
+        setSuccess(
+          "Account verified. Redirecting...",
+        );
+        router.replace(
+          authState.status === "authenticated" && safeNext
+            ? safeNext
+            : "/",
+        );
+        return;
+      }
+
+      if (safeNext?.startsWith("/marketplace")) {
+        setSuccess("Your account has been created. Returning to Marketplace...");
+        router.replace(safeNext);
+        return;
+      }
+
       setSuccess(
         "Your account has been created. Continue with business registration.",
       );
@@ -519,7 +736,7 @@ export default function AuthPage() {
                 }
                 disabled={loading}
                 required
-                minLength={mode === "signup" ? 6 : undefined}
+                minLength={mode === "signup" ? MIN_PASSWORD_LENGTH : undefined}
                 placeholder={
                   mode === "signin"
                     ? "Your password"

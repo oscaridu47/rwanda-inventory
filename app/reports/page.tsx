@@ -4,6 +4,10 @@ import { useEffect, useMemo, useState } from "react";
 import PermissionGuard from "../components/PermissionGuard";
 import { getCurrentBusinessId } from "../lib/auth";
 import { supabase } from "../lib/supabase";
+import {
+  fetchBusinessProducts,
+  fetchBusinessSaleItems,
+} from "../lib/secure-queries";
 
 type ReportProduct = {
   id: string;
@@ -20,15 +24,23 @@ type ReportProduct = {
   createdAt: string;
 };
 
+type PackagingConfig = {
+  productId: string;
+  baseUnit: string;
+  factors: Record<string, number>;
+};
+
 type ReportSaleItem = {
   id: string;
   saleId: string;
   productId: string | null;
   productName: string;
   quantity: number;
+  baseQuantity: number;
   unit: string;
   unitPrice: number;
   buyingPrice: number;
+  itemCost: number;
   totalPrice: number;
   createdAt: string;
 };
@@ -76,6 +88,214 @@ function formatDate(date: string) {
   }
 
   return parsed.toLocaleDateString();
+}
+
+function normalizePackagingFactors(
+  value: unknown,
+): Record<string, number> {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value)
+  ) {
+    return {};
+  }
+
+  const result: Record<
+    string,
+    number
+  > = {};
+
+  for (const [
+    key,
+    rawValue,
+  ] of Object.entries(
+    value as Record<
+      string,
+      unknown
+    >,
+  )) {
+    const numericValue =
+      Number(rawValue);
+
+    if (
+      Number.isFinite(
+        numericValue,
+      ) &&
+      numericValue > 0
+    ) {
+      result[key] =
+        numericValue;
+    }
+  }
+
+  return result;
+}
+
+function resolveSaleItemFactor(
+  productId: string | null,
+  unit: string,
+  productsById: Record<
+    string,
+    ReportProduct
+  >,
+  packagingMap: Record<
+    string,
+    PackagingConfig
+  >,
+): number {
+  if (!productId || !unit) {
+    return 1;
+  }
+
+  const product =
+    productsById[productId];
+
+  if (product && unit === product.unit) {
+    return 1;
+  }
+
+  const config =
+    packagingMap[productId];
+
+  if (config) {
+    if (unit === config.baseUnit) {
+      return 1;
+    }
+
+    const factor =
+      config.factors[unit];
+
+    if (
+      Number.isFinite(factor) &&
+      factor > 0
+    ) {
+      return factor;
+    }
+  }
+
+  if (
+    product &&
+    product.packageUnit &&
+    unit === product.packageUnit &&
+    Number.isFinite(
+      product.unitsPerPackage,
+    ) &&
+    (product.unitsPerPackage ?? 1) > 0
+  ) {
+    return Number(
+      product.unitsPerPackage,
+    );
+  }
+
+  return 1;
+}
+
+function computeSaleItemMetrics(
+  rawItem: {
+    product_id: string | null;
+    quantity: number;
+    unit: string;
+    unit_price: number;
+    buying_price: number;
+  },
+  productsById: Record<
+    string,
+    ReportProduct
+  >,
+  packagingMap: Record<
+    string,
+    PackagingConfig
+  >,
+): {
+  baseQuantity: number;
+  effectiveBuyingPrice: number;
+  itemCost: number;
+} {
+  const quantity = Number(
+    rawItem.quantity ?? 0,
+  );
+  const rawBuyingPrice = Number(
+    rawItem.buying_price ?? 0,
+  );
+  const unitPrice = Number(
+    rawItem.unit_price ?? 0,
+  );
+  const productId = rawItem.product_id
+    ? String(rawItem.product_id)
+    : null;
+  const unit = String(
+    rawItem.unit ?? "",
+  );
+
+  const factor =
+    resolveSaleItemFactor(
+      productId,
+      unit,
+      productsById,
+      packagingMap,
+    );
+
+  const baseQuantity =
+    quantity * factor;
+
+  if (
+    factor <= 1 ||
+    rawBuyingPrice <= 0
+  ) {
+    return {
+      baseQuantity,
+      effectiveBuyingPrice:
+        rawBuyingPrice,
+      itemCost:
+        rawBuyingPrice * quantity,
+    };
+  }
+
+  const product = productId
+    ? productsById[productId]
+    : undefined;
+  const productBaseBuyingPrice =
+    product
+      ? Number(product.buyingPrice || 0)
+      : 0;
+
+  const alreadyScaledAtPackageLevel =
+    productBaseBuyingPrice > 0 &&
+    Math.abs(
+      rawBuyingPrice -
+        productBaseBuyingPrice * factor,
+    ) < 0.01 &&
+    Math.abs(
+      rawBuyingPrice -
+        productBaseBuyingPrice,
+    ) >= 0.01;
+
+  const isBaseUnitBuyingPrice =
+    !alreadyScaledAtPackageLevel &&
+    ((productBaseBuyingPrice > 0 &&
+      Math.abs(
+        rawBuyingPrice -
+          productBaseBuyingPrice,
+      ) < 0.01) ||
+      unitPrice >=
+        rawBuyingPrice * factor * 0.5);
+
+  const effectiveBuyingPrice =
+    isBaseUnitBuyingPrice
+      ? rawBuyingPrice * factor
+      : rawBuyingPrice;
+
+  const itemCost =
+    isBaseUnitBuyingPrice
+      ? rawBuyingPrice * baseQuantity
+      : rawBuyingPrice * quantity;
+
+  return {
+    baseQuantity,
+    effectiveBuyingPrice,
+    itemCost,
+  };
 }
 
 function getStartOfToday() {
@@ -215,33 +435,27 @@ async function loadSupabaseReportData(
   businessId: string,
 ) {
   /*
-   * Load products, sales and expenses independently.
+   * Load products, packaging_configs, sales and expenses independently.
    *
    * This intentionally does not use the old localStorage
    * helpers from products.ts and sales.ts.
    */
 
   const [
-    productsResult,
+    productRows,
+    packagingResult,
     salesResult,
     expensesResult,
   ] = await Promise.all([
+    fetchBusinessProducts(businessId),
+
     supabase
-      .from("products")
+      .from("packaging_configs")
       .select(
         `
-          id,
-          business_id,
-          name,
-          barcode,
-          category,
-          quantity,
-          unit,
-          package_unit,
-          units_per_package,
-          buying_price,
-          selling_price,
-          created_at
+          product_id,
+          base_unit,
+          factors
         `,
       )
       .eq("business_id", businessId),
@@ -276,12 +490,6 @@ async function loadSupabaseReportData(
       .eq("business_id", businessId),
   ]);
 
-  if (productsResult.error) {
-    throw new Error(
-      `Products report query failed: ${productsResult.error.message}`,
-    );
-  }
-
   if (salesResult.error) {
     throw new Error(
       `Sales report query failed: ${salesResult.error.message}`,
@@ -293,8 +501,7 @@ async function loadSupabaseReportData(
       `Expenses report query failed: ${expensesResult.error.message}`,
     );
   }
-
-  const productRows = productsResult.data ?? [];
+  const packagingRows = packagingResult.data ?? [];
   const saleRows = salesResult.data ?? [];
   const expenseRows = expensesResult.data ?? [];
 
@@ -324,31 +531,23 @@ async function loadSupabaseReportData(
       (sale) => sale.id,
     );
 
-    const saleItemsResult = await supabase
-      .from("sale_items")
-      .select(
-        `
-          id,
-          sale_id,
-          product_id,
-          product_name,
-          quantity,
-          unit,
-          unit_price,
-          buying_price,
-          total_price,
-          created_at
-        `,
-      )
-      .in("sale_id", saleIds);
+    const loadedSaleItems = await fetchBusinessSaleItems(
+      businessId,
+      saleIds,
+    );
 
-    if (saleItemsResult.error) {
-      throw new Error(
-        `Sale items report query failed: ${saleItemsResult.error.message}`,
-      );
-    }
-
-    saleItemRows = saleItemsResult.data ?? [];
+    saleItemRows = loadedSaleItems.map((item) => ({
+      id: String(item.id),
+      sale_id: String(item.sale_id),
+      product_id: item.product_id,
+      product_name: String(item.product_name ?? ""),
+      quantity: Number(item.quantity ?? 0),
+      unit: String(item.unit ?? ""),
+      unit_price: Number(item.unit_price ?? 0),
+      buying_price: Number(item.buying_price ?? 0),
+      total_price: Number(item.total_price ?? 0),
+      created_at: String(item.created_at ?? ""),
+    }));
   }
 
   const products: ReportProduct[] =
@@ -376,10 +575,95 @@ async function loadSupabaseReportData(
       ),
     }));
 
+  const productsById: Record<
+    string,
+    ReportProduct
+  > = {};
+
+  for (const product of products) {
+    productsById[product.id] = product;
+  }
+
+  const packagingMap: Record<
+    string,
+    PackagingConfig
+  > = {};
+
+  for (const row of packagingRows) {
+    const productId = String(
+      row.product_id ?? "",
+    );
+
+    if (!productId) {
+      continue;
+    }
+
+    packagingMap[productId] = {
+      productId,
+      baseUnit: String(
+        row.base_unit ?? "",
+      ),
+      factors:
+        normalizePackagingFactors(
+          row.factors,
+        ),
+    };
+  }
+
+  for (const product of products) {
+    const existing =
+      packagingMap[product.id];
+    const mergedFactors: Record<
+      string,
+      number
+    > = {
+      ...(existing &&
+      existing.baseUnit === product.unit
+        ? existing.factors
+        : {}),
+      [product.unit]: 1,
+    };
+
+    const pkgFactor = Number(
+      product.unitsPerPackage ?? 1,
+    );
+
+    if (
+      product.packageUnit &&
+      product.packageUnit !==
+        product.unit &&
+      Number.isFinite(pkgFactor) &&
+      pkgFactor > 1 &&
+      !mergedFactors[
+        product.packageUnit
+      ]
+    ) {
+      mergedFactors[
+        product.packageUnit
+      ] = pkgFactor;
+    }
+
+    packagingMap[product.id] = {
+      productId: product.id,
+      baseUnit: product.unit,
+      factors: mergedFactors,
+    };
+  }
+
   const itemsBySaleId =
     new Map<string, ReportSaleItem[]>();
 
   saleItemRows.forEach((item) => {
+    const {
+      baseQuantity,
+      effectiveBuyingPrice,
+      itemCost,
+    } = computeSaleItemMetrics(
+      item,
+      productsById,
+      packagingMap,
+    );
+
     const mappedItem: ReportSaleItem = {
       id: String(item.id),
       saleId: String(item.sale_id),
@@ -390,13 +674,13 @@ async function loadSupabaseReportData(
         item.product_name ?? "",
       ),
       quantity: Number(item.quantity ?? 0),
+      baseQuantity,
       unit: String(item.unit ?? ""),
       unitPrice: Number(
         item.unit_price ?? 0,
       ),
-      buyingPrice: Number(
-        item.buying_price ?? 0,
-      ),
+      buyingPrice: effectiveBuyingPrice,
+      itemCost,
       totalPrice: Number(
         item.total_price ?? 0,
       ),
@@ -431,8 +715,7 @@ async function loadSupabaseReportData(
             Number(item.totalPrice || 0);
 
           const cost =
-            Number(item.buyingPrice || 0) *
-            Number(item.quantity || 0);
+            Number(item.itemCost || 0);
 
           return sum + (revenue - cost);
         },
@@ -571,7 +854,9 @@ function ReportsContent() {
   }
 
   useEffect(() => {
-    void loadReportData();
+    void Promise.resolve().then(
+      () => loadReportData(),
+    );
 
     const handleChange = () => {
       void loadReportData();
@@ -669,11 +954,8 @@ function ReportsContent() {
               return (
                 itemTotal +
                 Number(
-                  item.buyingPrice || 0,
-                ) *
-                  Number(
-                    item.quantity || 0,
-                  )
+                  item.itemCost || 0,
+                )
               );
             },
             0,
@@ -720,7 +1002,9 @@ function ReportsContent() {
           (itemTotal, item) =>
             itemTotal +
             Number(
-              item.quantity || 0,
+              item.baseQuantity ||
+                item.quantity ||
+                0,
             ),
           0,
         ),
@@ -760,8 +1044,11 @@ function ReportsContent() {
             product?.name ||
             "Unknown Product";
 
-          const quantity =
-            Number(item.quantity || 0);
+          const quantity = Number(
+            item.baseQuantity ||
+              item.quantity ||
+              0,
+          );
 
           const revenue =
             Number(item.totalPrice || 0);
@@ -803,6 +1090,7 @@ function ReportsContent() {
         {
           productId: string;
           name: string;
+          quantity: number;
           profit: number;
           revenue: number;
         }
@@ -828,16 +1116,18 @@ function ReportsContent() {
             product?.name ||
             "Unknown Product";
 
-          const quantity =
-            Number(item.quantity || 0);
+          const quantity = Number(
+            item.baseQuantity ||
+              item.quantity ||
+              0,
+          );
 
           const revenue =
             Number(item.totalPrice || 0);
 
-          const cost =
-            Number(
-              item.buyingPrice || 0,
-            ) * quantity;
+          const cost = Number(
+            item.itemCost || 0,
+          );
 
           const profit =
             revenue - cost;
@@ -846,6 +1136,9 @@ function ReportsContent() {
             productMap.get(productId);
 
           if (existing) {
+            existing.quantity +=
+              quantity;
+
             existing.revenue +=
               revenue;
 
@@ -855,6 +1148,7 @@ function ReportsContent() {
             productMap.set(productId, {
               productId,
               name,
+              quantity,
               revenue,
               profit,
             });
@@ -1391,7 +1685,8 @@ function ReportsContent() {
                             ) =>
                               sum +
                               Number(
-                                item.quantity ||
+                                item.baseQuantity ||
+                                  item.quantity ||
                                   0,
                               ),
                             0,

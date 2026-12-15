@@ -14,6 +14,7 @@ import {
   type AppRole,
   type Permission,
 } from "../lib/permissions";
+import { validateNewPassword } from "../lib/security/validation";
 
 type EmployeeRole = "manager" | "staff" | "worker";
 
@@ -79,6 +80,46 @@ function roleLabel(role: AppRole): string {
   }
 }
 
+async function getAccessToken(): Promise<string | null> {
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+
+  return session?.access_token ?? null;
+}
+
+async function fetchTeamEmployees(businessId: string | null): Promise<User[]> {
+  const token = await getAccessToken();
+
+  if (!token) {
+    throw new Error("Your session has expired. Please log in again.");
+  }
+
+  const query = businessId
+    ? `?businessId=${encodeURIComponent(businessId)}`
+    : "";
+
+  const response = await fetch(`/api/team-users${query}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    cache: "no-store",
+  });
+
+  const data = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    throw new Error(data?.error || "Failed to load employees.");
+  }
+
+  const apiEmployees = Array.isArray(data?.employees)
+    ? (data.employees as ApiEmployee[])
+    : [];
+
+  return apiEmployees.map(apiEmployeeToUser);
+}
+
 export default function AccountsPage() {
   const [employees, setEmployees] = useState<User[]>([]);
   const [form, setForm] = useState<EmployeeForm>(EMPTY_FORM);
@@ -99,44 +140,13 @@ export default function AccountsPage() {
 
   const permissions = useMemo(() => getAllPermissions(), []);
 
-  async function getAccessToken(): Promise<string | null> {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-
-    return session?.access_token ?? null;
-  }
-
   async function loadEmployees() {
     setLoading(true);
     setError("");
 
     try {
-      const token = await getAccessToken();
-
-      if (!token) {
-        throw new Error("Your session has expired. Please log in again.");
-      }
-
-      const response = await fetch("/api/team-users", {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-        cache: "no-store",
-      });
-
-      const data = await response.json().catch(() => null);
-
-      if (!response.ok) {
-        throw new Error(data?.error || "Failed to load employees.");
-      }
-
-      const apiEmployees = Array.isArray(data?.employees)
-        ? (data.employees as ApiEmployee[])
-        : [];
-
-      setEmployees(apiEmployees.map(apiEmployeeToUser));
+      const loadedEmployees = await fetchTeamEmployees(businessId);
+      setEmployees(loadedEmployees);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to load employees."
@@ -147,8 +157,35 @@ export default function AccountsPage() {
   }
 
   useEffect(() => {
-    void loadEmployees();
-  }, []);
+    let cancelled = false;
+
+    async function loadInitialEmployees() {
+      try {
+        const loadedEmployees = await fetchTeamEmployees(businessId);
+
+        if (!cancelled) {
+          setEmployees(loadedEmployees);
+          setError("");
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(
+            err instanceof Error ? err.message : "Failed to load employees."
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+
+    void loadInitialEmployees();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [businessId]);
 
   function resetForm() {
     setForm(EMPTY_FORM);
@@ -225,8 +262,9 @@ export default function AccountsPage() {
       return;
     }
 
-    if (cleanPassword.length < 6) {
-      setError("Password must be at least 6 characters.");
+    const passwordCheck = validateNewPassword(cleanPassword);
+    if (!passwordCheck.valid) {
+      setError(passwordCheck.error);
       return;
     }
 
@@ -307,6 +345,7 @@ export default function AccountsPage() {
         },
         body: JSON.stringify({
           id: employee.id,
+          businessId,
           active: !employee.active,
         }),
       });
@@ -363,6 +402,7 @@ export default function AccountsPage() {
         },
         body: JSON.stringify({
           id: employee.id,
+          businessId,
           permissions: employee.permissions ?? [],
         }),
       });
@@ -386,7 +426,7 @@ export default function AccountsPage() {
 
   async function deleteEmployee(employee: User) {
     const confirmed = window.confirm(
-      `Delete the employee account for "${employee.name}"?\n\nThis action cannot be easily undone.`
+      `Remove "${employee.name}" from your business?\n\nTheir access to this business will be revoked without deleting their global account.`
     );
 
     if (!confirmed) {
@@ -403,8 +443,11 @@ export default function AccountsPage() {
         throw new Error("Your session has expired. Please log in again.");
       }
 
+      const businessQuery = businessId
+        ? `&businessId=${encodeURIComponent(businessId)}`
+        : "";
       const response = await fetch(
-        `/api/team-users?id=${encodeURIComponent(employee.id)}`,
+        `/api/team-users?id=${encodeURIComponent(employee.id)}${businessQuery}`,
         {
           method: "DELETE",
           headers: {
@@ -431,7 +474,7 @@ export default function AccountsPage() {
         setOpenPermissionsId(null);
       }
 
-      setSuccess(`Employee ${employee.name} was deleted.`);
+      setSuccess(`Employee ${employee.name} was removed from your business.`);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to delete employee."

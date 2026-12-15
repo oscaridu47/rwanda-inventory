@@ -31,7 +31,7 @@ type ProductRow = {
   category: string | null;
   quantity: number;
   unit: string;
-  buying_price: number | null;
+  buying_price?: number | null;
   selling_price: number | null;
   created_at: string;
   package_unit: string | null;
@@ -181,7 +181,6 @@ export default function PackagingSettingsPage() {
                 category,
                 quantity,
                 unit,
-                buying_price,
                 selling_price,
                 created_at,
                 package_unit,
@@ -404,7 +403,7 @@ export default function PackagingSettingsPage() {
           <div className="mb-6">
             <div className="mb-2 flex items-center gap-2 text-sm text-gray-500">
               <Link
-                href="/business-settings"
+                href="/settings"
                 className="hover:text-gray-900"
               >
                 Business Settings

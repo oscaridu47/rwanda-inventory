@@ -32,6 +32,11 @@ export const STOCK_MOVEMENT_EVENT =
 
 export type StockMovementType =
   | "received"
+  | "adjustment"
+  | "sale";
+
+export type MutableStockMovementType =
+  | "received"
   | "adjustment";
 
 export type StockMovement = {
@@ -86,7 +91,7 @@ type ProductRow = {
   unit: string | null;
   package_unit: string | null;
   units_per_package: number | string | null;
-  buying_price: number | string | null;
+  buying_price?: number | string | null;
   selling_price: number | string | null;
   created_at: string | null;
 };
@@ -456,7 +461,9 @@ function mapRpcMovement(
     type:
       rawType === "adjustment"
         ? "adjustment"
-        : "received",
+        : rawType === "sale"
+          ? "sale"
+          : "received",
 
     quantityChange:
       toNumber(
@@ -492,7 +499,9 @@ function mapMovementRow(
       row.movement_type ===
       "adjustment"
         ? "adjustment"
-        : "received",
+        : row.movement_type === "sale"
+          ? "sale"
+          : "received",
 
     quantityChange:
       toNumber(
@@ -784,11 +793,19 @@ export async function getStockMovements(): Promise<
  * We are NOT changing the database stock
  * security or RPC here.
  */
+function createStockIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `stock-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 export async function recordStockMovement(
   productId: string,
   quantityChange: number,
   reason: string,
-  type: StockMovementType,
+  type: MutableStockMovementType,
+  idempotencyKey?: string,
 ): Promise<{
   product: Product;
   movement: StockMovement;
@@ -857,6 +874,9 @@ export async function recordStockMovement(
 
         p_movement_type:
           databaseMovementType,
+
+        p_idempotency_key:
+          idempotencyKey ?? createStockIdempotencyKey(),
       },
     );
 
@@ -914,7 +934,7 @@ export async function addStockMovement(
   product: Product,
   quantityChange: number,
   reason: string,
-  type: StockMovementType = "received",
+  type: MutableStockMovementType = "received",
 ): Promise<StockMovement> {
   const result =
     await recordStockMovement(
@@ -969,7 +989,6 @@ export async function addProductStock(
           unit,
           package_unit,
           units_per_package,
-          buying_price,
           selling_price,
           created_at
         `,
@@ -1088,7 +1107,6 @@ export async function removeProductStock(
           unit,
           package_unit,
           units_per_package,
-          buying_price,
           selling_price,
           created_at
         `,

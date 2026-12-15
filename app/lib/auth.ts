@@ -6,6 +6,7 @@ import type {
 } from "./permissions";
 
 import { supabase } from "./supabase";
+import { evaluateBusinessEligibility } from "./security/validation";
 
 export type User = {
   id: string;
@@ -30,6 +31,26 @@ export type CachedBusiness = {
   subscriptionEndDate?: string | null;
   createdAt: string;
   updatedAt?: string;
+};
+
+export type AuthResolutionStatus =
+  | "authenticated"
+  | "platform_admin"
+  | "unauthenticated"
+  | "needs_onboarding"
+  | "inactive_membership"
+  | "pending_approval"
+  | "rejected"
+  | "suspended"
+  | "subscription_expired"
+  | "error";
+
+export type AuthResolutionResult = {
+  status: AuthResolutionStatus;
+  user: User | null;
+  business: CachedBusiness | null;
+  authUserId?: string | null;
+  message?: string;
 };
 
 /*
@@ -58,8 +79,17 @@ const USERS_CHANGED_EVENT =
 const BUSINESS_STORAGE_KEY =
   "rwanda-inventory-businesses";
 
+const ACTIVE_BUSINESS_STORAGE_KEY =
+  "rwanda-inventory-active-business-id";
+
+const PACKAGING_STORAGE_KEY =
+  "rwanda-inventory-packaging-configs-v1";
+
 const LEGACY_USERS_STORAGE_KEY =
   "rwanda-inventory-users";
+
+const RWANDA_INVENTORY_KEY_PREFIX =
+  "rwanda-inventory-";
 
 /*
  * -------------------------------------------------------
@@ -119,13 +149,59 @@ function clearAuthenticationCache(): void {
     return;
   }
 
-  localStorage.removeItem(
-    SESSION_STORAGE_KEY
-  );
+  try {
+    localStorage.removeItem(
+      SESSION_STORAGE_KEY
+    );
 
-  localStorage.removeItem(
-    USER_CACHE_KEY
-  );
+    localStorage.removeItem(
+      USER_CACHE_KEY
+    );
+
+    localStorage.removeItem(
+      BUSINESS_STORAGE_KEY
+    );
+
+    localStorage.removeItem(
+      ACTIVE_BUSINESS_STORAGE_KEY
+    );
+
+    localStorage.removeItem(
+      PACKAGING_STORAGE_KEY
+    );
+
+    localStorage.removeItem(
+      LEGACY_USERS_STORAGE_KEY
+    );
+
+    const keysToRemove: string[] = [];
+
+    for (
+      let index = 0;
+      index < localStorage.length;
+      index += 1
+    ) {
+      const key =
+        localStorage.key(index);
+
+      if (
+        key &&
+        key.startsWith(
+          RWANDA_INVENTORY_KEY_PREFIX
+        )
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+
+    for (const key of keysToRemove) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    /*
+     * Storage cleanup errors must never break auth flows.
+     */
+  }
 
   notifyUsersChanged();
 }
@@ -414,6 +490,18 @@ export function getCurrentBusinessId(): string | null {
   return user.businessId ?? null;
 }
 
+export function setActiveBusinessId(businessId: string): void {
+  if (!isBrowser() || !businessId.trim()) {
+    return;
+  }
+
+  try {
+    localStorage.setItem(ACTIVE_BUSINESS_STORAGE_KEY, businessId.trim());
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export function getCurrentUserPermissions(): Permission[] {
   const user =
     getCurrentUser();
@@ -446,34 +534,280 @@ export function isLoggedIn(): boolean {
 
 /*
  * -------------------------------------------------------
- * Supabase authentication hydration
+ * Cached business lookup & auth state listener
  * -------------------------------------------------------
  */
 
-export async function hydrateCurrentUser(): Promise<User | null> {
+export function getCachedBusinessById(
+  businessId?: string | null
+): CachedBusiness | null {
+  if (!isBrowser() || !businessId) {
+    return null;
+  }
+
+  try {
+    const stored =
+      localStorage.getItem(
+        BUSINESS_STORAGE_KEY
+      );
+
+    if (!stored) {
+      return null;
+    }
+
+    const parsed =
+      JSON.parse(stored);
+
+    if (!Array.isArray(parsed)) {
+      return null;
+    }
+
+    return (
+      (parsed as CachedBusiness[]).find(
+        (item) =>
+          item.id === businessId
+      ) ?? null
+    );
+  } catch {
+    return null;
+  }
+}
+
+let authListenerInitialized = false;
+
+function ensureAuthStateListener(): void {
+  if (!isBrowser() || authListenerInitialized) {
+    return;
+  }
+
+  authListenerInitialized = true;
+
+  supabase.auth.onAuthStateChange(
+    (event, session) => {
+      if (event === "SIGNED_OUT") {
+        clearAuthenticationCache();
+        return;
+      }
+
+      if (
+        (event === "SIGNED_IN" ||
+          event === "TOKEN_REFRESHED") &&
+        session?.user?.id
+      ) {
+        try {
+          const currentSessionUserId =
+            localStorage.getItem(
+              SESSION_STORAGE_KEY
+            );
+
+          if (
+            currentSessionUserId &&
+            currentSessionUserId !==
+              session.user.id
+          ) {
+            localStorage.removeItem(
+              SESSION_STORAGE_KEY
+            );
+          }
+
+          const cachedForSession =
+            getUserById(
+              session.user.id
+            );
+
+          if (
+            cachedForSession &&
+            cachedForSession.active
+          ) {
+            localStorage.setItem(
+              SESSION_STORAGE_KEY,
+              session.user.id
+            );
+          }
+        } catch {
+          /*
+           * Ignore localStorage errors in listener.
+           */
+        }
+      }
+    }
+  );
+}
+
+function isDefiniteInvalidSessionError(
+  error: {
+    message?: string;
+    status?: number;
+    name?: string;
+  } | null
+): boolean {
+  if (!error) {
+    return false;
+  }
+
+  if (
+    error.status === 401 ||
+    error.status === 403
+  ) {
+    return true;
+  }
+
+  const msg = (
+    error.message ?? ""
+  ).toLowerCase();
+
+  return (
+    msg.includes(
+      "invalid refresh token"
+    ) ||
+    msg.includes(
+      "refresh_token_not_found"
+    ) ||
+    msg.includes(
+      "session_not_found"
+    ) ||
+    msg.includes(
+      "auth session missing"
+    ) ||
+    msg.includes(
+      "invalid claim"
+    ) ||
+    msg.includes(
+      "user from sub claim in jwt does not exist"
+    )
+  );
+}
+
+/*
+ * -------------------------------------------------------
+ * Supabase authentication state resolution & hydration
+ * -------------------------------------------------------
+ */
+
+export async function resolveCurrentAuthState(): Promise<AuthResolutionResult> {
   removeLegacyPasswordStorage();
+  ensureAuthStateListener();
 
   const {
-    data: {
-      user: authUser,
-    },
+    data: sessionData,
+    error: sessionError,
+  } =
+    await supabase.auth.getSession();
+
+  const sessionUser =
+    sessionData?.session?.user ??
+    null;
+
+  const {
+    data: userData,
     error: authError,
   } =
     await supabase.auth.getUser();
 
+  let authUser =
+    userData?.user ?? null;
+
+  /*
+   * If getUser() failed due to a temporary network/fetch error
+   * while a local session exists, preserve the session user
+   * instead of falsely treating the user as logged out.
+   */
   if (
-    authError ||
-    !authUser
+    !authUser &&
+    sessionUser &&
+    authError &&
+    !isDefiniteInvalidSessionError(
+      authError
+    )
   ) {
+    authUser = sessionUser;
+  }
+
+  if (!authUser) {
+    if (
+      sessionError &&
+      !isDefiniteInvalidSessionError(
+        sessionError
+      )
+    ) {
+      const fallbackUser =
+        getCurrentUser();
+
+      return {
+        status: "error",
+        user: fallbackUser,
+        business:
+          getCachedBusinessById(
+            fallbackUser?.businessId
+          ),
+        message:
+          sessionError.message ||
+          "Unable to read authentication session.",
+      };
+    }
+
     clearAuthenticationCache();
-    return null;
+
+    return {
+      status: "unauthenticated",
+      user: null,
+      business: null,
+    };
+  }
+
+  const cachedUserForAuthId =
+    getUserById(authUser.id);
+
+  /*
+   * 1. Check trusted platform-administrator authorization.
+   * Platform administrators are authorized via private.platform_admin
+   * through is_current_platform_admin() and do not require a business
+   * membership or a public.profiles row.
+   */
+  const isPlatformAdminUser =
+    await isPlatformAdmin();
+
+  if (isPlatformAdminUser) {
+    const adminUser: User = {
+      id: authUser.id,
+      name:
+        authUser.user_metadata?.full_name ??
+        authUser.email?.split("@")[0] ??
+        "Platform Administrator",
+      username:
+        authUser.user_metadata?.username ??
+        authUser.email?.split("@")[0] ??
+        "admin",
+      email:
+        authUser.email ?? "",
+      role: "admin",
+      permissions: [],
+      active: true,
+      createdAt:
+        authUser.created_at ??
+        new Date().toISOString(),
+    };
+
+    cacheCurrentUser(adminUser);
+
+    return {
+      status: "platform_admin",
+      user: adminUser,
+      business: null,
+      authUserId: authUser.id,
+    };
   }
 
   /*
-   * Find active membership.
+   * Query all memberships for this user without filtering active=true in SQL
+   * so we can accurately distinguish:
+   * 1) Active membership (active === true or active === null)
+   * 2) Deactivated membership (row exists with active === false)
+   * 3) No membership rows at all
+   * 4) Database/network/RLS query error
    */
   const {
-    data: membership,
+    data: memberships,
     error: membershipError,
   } =
     await supabase
@@ -494,92 +828,235 @@ export async function hydrateCurrentUser(): Promise<User | null> {
         "user_id",
         authUser.id
       )
-      .eq(
-        "active",
-        true
-      )
       .order(
         "created_at",
         {
           ascending: false,
         }
-      )
-      .limit(1)
-      .maybeSingle();
+      );
+
+  if (membershipError) {
+    /*
+     * Never clear cache or redirect to /register on a database/network error.
+     */
+    const usableCachedUser =
+      cachedUserForAuthId &&
+      cachedUserForAuthId.businessId &&
+      cachedUserForAuthId.active
+        ? cachedUserForAuthId
+        : null;
+
+    if (usableCachedUser && isBrowser()) {
+      localStorage.setItem(
+        SESSION_STORAGE_KEY,
+        usableCachedUser.id
+      );
+    }
+
+    return {
+      status: "error",
+      user: usableCachedUser,
+      business:
+        getCachedBusinessById(
+          usableCachedUser?.businessId
+        ),
+      authUserId: authUser.id,
+      message:
+        membershipError.message ||
+        "Unable to verify business membership. Please check your connection and try again.",
+    };
+  }
+
+  const membershipRows =
+    Array.isArray(memberships)
+      ? memberships
+      : [];
+
+  const activeMembershipRows = membershipRows.filter(
+    (row) =>
+      row.active !== false &&
+      Boolean(row.business_id)
+  );
+
+  const preferredBusinessId = isBrowser()
+    ? localStorage.getItem(ACTIVE_BUSINESS_STORAGE_KEY)
+    : null;
+
+  let activeMembership =
+    (preferredBusinessId
+      ? activeMembershipRows.find(
+          (row) => row.business_id === preferredBusinessId
+        )
+      : null) ??
+    activeMembershipRows[0] ??
+    null;
 
   if (
-    membershipError ||
-    !membership
+    membershipRows.length > 0 &&
+    !activeMembership
   ) {
     clearAuthenticationCache();
-    return null;
+
+    return {
+      status:
+        "inactive_membership",
+      user: null,
+      business: null,
+      authUserId: authUser.id,
+      message:
+        "Your user account has been deactivated. Please contact your business administrator.",
+    };
   }
 
   /*
-   * Load profile.
+   * Load profile using select("*") so optional columns never cause
+   * a missing-column error across schema versions.
    */
   const {
-    data: profile,
+    data: profileRecord,
+    error: profileError,
   } =
     await supabase
       .from("profiles")
-      .select(
-        `
-          id,
-          full_name,
-          username,
-          email,
-          created_at
-        `
-      )
+      .select("*")
       .eq(
         "id",
         authUser.id
       )
       .maybeSingle();
 
+  const profile =
+    profileRecord as {
+      id?: string;
+      full_name?: string | null;
+      username?: string | null;
+      email?: string | null;
+      role?: string | null;
+      permissions?: unknown;
+      business_id?: string | null;
+      active?: boolean | null;
+      created_at?: string | null;
+    } | null;
+
+  if (!activeMembership) {
+    /*
+     * Check if profile holds a fallback business_id link.
+     */
+    if (
+      profile &&
+      typeof profile.business_id ===
+        "string" &&
+      profile.business_id.trim()
+        .length > 0
+    ) {
+      if (profile.active === false) {
+        clearAuthenticationCache();
+
+        return {
+          status:
+            "inactive_membership",
+          user: null,
+          business: null,
+          authUserId: authUser.id,
+          message:
+            "Your user account has been deactivated. Please contact your business administrator.",
+        };
+      }
+
+      activeMembership = {
+        id:
+          profile.id ??
+          authUser.id,
+        business_id:
+          profile.business_id,
+        role:
+          (profile.role as AppRole) ||
+          "owner",
+        permissions:
+          Array.isArray(
+            profile.permissions
+          )
+            ? profile.permissions
+            : [],
+        active: true,
+        created_at:
+          profile.created_at ??
+          authUser.created_at ??
+          new Date().toISOString(),
+      };
+    } else if (profileError) {
+      const usableCachedUser =
+        cachedUserForAuthId &&
+        cachedUserForAuthId.businessId &&
+        cachedUserForAuthId.active
+          ? cachedUserForAuthId
+          : null;
+
+      return {
+        status: "error",
+        user: usableCachedUser,
+        business:
+          getCachedBusinessById(
+            usableCachedUser?.businessId
+          ),
+        authUserId: authUser.id,
+        message:
+          profileError.message ||
+          "Unable to load user profile. Please try again.",
+      };
+    } else {
+      /*
+       * Confirmed: user is authenticated in Supabase Auth,
+       * and neither business_members nor profiles has any business link
+       * (with zero query errors).
+       */
+      clearAuthenticationCache();
+
+      return {
+        status: "needs_onboarding",
+        user: null,
+        business: null,
+        authUserId: authUser.id,
+      };
+    }
+  }
+
   /*
-   * Load business.
+   * Load business using select("*") so optional columns never break hydration.
+   * Even if loading the businesses row fails or is restricted by RLS,
+   * the user's membership in activeMembership.business_id is already confirmed.
    */
   const {
-    data: business,
-    error: businessError,
+    data: businessRecord,
   } =
     await supabase
       .from("businesses")
-      .select(
-        `
-          id,
-          name,
-          status,
-          payment_status,
-          plan,
-          subscription_start_date,
-          subscription_end_date,
-          created_at,
-          updated_at
-        `
-      )
+      .select("*")
       .eq(
         "id",
-        membership.business_id
+        activeMembership.business_id
       )
       .maybeSingle();
 
-  if (
-    businessError ||
-    !business
-  ) {
-    clearAuthenticationCache();
-    return null;
-  }
+  const business =
+    businessRecord as {
+      id: string;
+      name?: string | null;
+      status?: string | null;
+      payment_status?: string | null;
+      plan?: string | null;
+      subscription_start_date?: string | null;
+      subscription_end_date?: string | null;
+      created_at?: string | null;
+      updated_at?: string | null;
+    } | null;
 
   const permissions: Permission[] =
     Array.isArray(
-      membership.permissions
+      activeMembership.permissions
     )
       ? (
-          membership.permissions as Permission[]
+          activeMembership.permissions as Permission[]
         )
       : [];
 
@@ -607,15 +1084,17 @@ export async function hydrateCurrentUser(): Promise<User | null> {
       "",
 
     businessId:
-      membership.business_id,
+      activeMembership.business_id,
 
     role:
-      membership.role as AppRole,
+      (activeMembership.role as AppRole) ||
+      "owner",
 
     permissions,
 
     active:
-      membership.active === true,
+      activeMembership.active !==
+      false,
 
     createdAt:
       profile?.created_at ??
@@ -623,14 +1102,150 @@ export async function hydrateCurrentUser(): Promise<User | null> {
       new Date().toISOString(),
   };
 
-  cacheSupabaseBusiness(
-    business,
-    authUser.id
-  );
+  let cachedBusiness =
+    getCachedBusinessById(
+      activeMembership.business_id
+    );
+
+  if (business) {
+    cachedBusiness =
+      cacheSupabaseBusiness(
+        {
+          id: business.id,
+          name:
+            business.name ||
+            cachedBusiness?.businessName ||
+            "My Business",
+          status:
+            business.status ??
+            cachedBusiness?.status ??
+            "pending",
+          payment_status:
+            business.payment_status ??
+            cachedBusiness?.paymentStatus ??
+            "pending",
+          plan:
+            business.plan ??
+            cachedBusiness?.plan ??
+            "Basic",
+          subscription_start_date:
+            business.subscription_start_date ??
+            cachedBusiness?.subscriptionStartDate ??
+            null,
+          subscription_end_date:
+            business.subscription_end_date ??
+            cachedBusiness?.subscriptionEndDate ??
+            null,
+          created_at:
+            business.created_at ??
+            cachedBusiness?.createdAt ??
+            new Date().toISOString(),
+          updated_at:
+            business.updated_at ??
+            cachedBusiness?.updatedAt ??
+             null,
+        },
+        authUser.id
+      );
+  } else if (!cachedBusiness) {
+    cachedBusiness =
+      cacheSupabaseBusiness(
+        {
+          id: activeMembership.business_id,
+          name: "My Business",
+          status: "pending",
+          payment_status: "pending",
+          plan: "Basic",
+          created_at:
+            new Date().toISOString(),
+        },
+        authUser.id
+      );
+  }
 
   cacheCurrentUser(user);
 
-  return user;
+  const normalizedStatus = (
+    cachedBusiness?.status ||
+    business?.status ||
+    "pending"
+  ).trim().toLowerCase();
+
+  if (normalizedStatus === "pending") {
+    return {
+      status: "pending_approval",
+      user,
+      business: cachedBusiness,
+      authUserId: authUser.id,
+      message:
+        "Your business registration is awaiting platform administrator approval.",
+    };
+  }
+
+  if (normalizedStatus === "rejected") {
+    return {
+      status: "rejected",
+      user,
+      business: cachedBusiness,
+      authUserId: authUser.id,
+      message:
+        "Your business registration has been rejected by the platform administrator.",
+    };
+  }
+
+  if (normalizedStatus === "suspended") {
+    return {
+      status: "suspended",
+      user,
+      business: cachedBusiness,
+      authUserId: authUser.id,
+      message:
+        "Your business account has been suspended by the platform administrator.",
+    };
+  }
+
+  const eligibility = evaluateBusinessEligibility(cachedBusiness);
+  if (!eligibility.eligible && (eligibility.reason === "expired" || eligibility.reason === "unpaid")) {
+    return {
+      status: "subscription_expired",
+      user,
+      business: cachedBusiness,
+      authUserId: authUser.id,
+      message: eligibility.message,
+    };
+  }
+
+  return {
+    status: "authenticated",
+    user,
+    business: cachedBusiness,
+    authUserId: authUser.id,
+  };
+}
+
+export async function hydrateCurrentUser(): Promise<User | null> {
+  const result =
+    await resolveCurrentAuthState();
+
+  if (
+    result.status ===
+      "authenticated" ||
+    result.status ===
+      "platform_admin" ||
+    result.status ===
+      "pending_approval" ||
+    result.status ===
+      "rejected" ||
+    result.status ===
+      "suspended" ||
+    result.status ===
+      "subscription_expired" ||
+    result.status === "error"
+  ) {
+    return result.user;
+  }
+
+  return null;
 }
 
 /*
@@ -640,47 +1255,72 @@ export async function hydrateCurrentUser(): Promise<User | null> {
  */
 
 export async function getCurrentBusiness(): Promise<CachedBusiness | null> {
-  const user =
+  let user =
     getCurrentUser();
+
+  if (!user?.businessId) {
+    user =
+      await hydrateCurrentUser();
+  }
 
   if (!user?.businessId) {
     return null;
   }
 
   const {
-    data: business,
+    data: businessRecord,
     error,
   } =
     await supabase
       .from("businesses")
-      .select(
-        `
-          id,
-          name,
-          status,
-          payment_status,
-          plan,
-          subscription_start_date,
-          subscription_end_date,
-          created_at,
-          updated_at
-        `
-      )
+      .select("*")
       .eq(
         "id",
         user.businessId
       )
       .maybeSingle();
 
+  const business =
+    businessRecord as {
+      id: string;
+      name?: string | null;
+      status?: string | null;
+      payment_status?: string | null;
+      plan?: string | null;
+      subscription_start_date?: string | null;
+      subscription_end_date?: string | null;
+      created_at?: string | null;
+      updated_at?: string | null;
+    } | null;
+
   if (
     error ||
     !business
   ) {
-    return null;
+    return getCachedBusinessById(
+      user.businessId
+    );
   }
 
   return cacheSupabaseBusiness(
-    business,
+    {
+      id: business.id,
+      name:
+        business.name ||
+        "My Business",
+      status: business.status,
+      payment_status:
+        business.payment_status,
+      plan: business.plan,
+      subscription_start_date:
+        business.subscription_start_date,
+      subscription_end_date:
+        business.subscription_end_date,
+      created_at:
+        business.created_at,
+      updated_at:
+        business.updated_at,
+    },
     user.id
   );
 }
@@ -713,14 +1353,22 @@ export async function isPlatformAdmin(): Promise<boolean> {
  * -------------------------------------------------------
  */
 
-export function logout(): void {
+export async function logout(): Promise<void> {
   if (!isBrowser()) {
     return;
   }
 
   clearAuthenticationCache();
 
-  void supabase.auth.signOut();
+  try {
+    await supabase.auth.signOut();
+  } catch {
+    /*
+     * Ignore network errors during sign-out after clearing local cache.
+     */
+  }
+
+  clearAuthenticationCache();
 }
 
 /*

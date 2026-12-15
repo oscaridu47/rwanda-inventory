@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
   FormEvent,
   Suspense,
+  useCallback,
   useEffect,
   useMemo,
   useState,
@@ -24,8 +25,27 @@ import {
 } from "@/app/lib/products";
 
 import {
+  loadPackagingConfigsFromSupabase,
+  savePackagingConfigToSupabase,
+  type PackagingConfig,
+  type PackagingFactors,
+} from "@/app/lib/packaging";
+
+import {
   getCurrentBusinessId,
+  getCurrentUser,
+  hydrateCurrentUser,
+  type User,
 } from "@/app/lib/auth";
+
+import {
+  canViewFinancialCosts,
+  hasPermission,
+} from "@/app/lib/permissions";
+import {
+  createClientIdempotencyKey,
+  fetchBusinessProducts,
+} from "@/app/lib/secure-queries";
 
 import { supabase } from "@/app/lib/supabase";
 
@@ -66,7 +86,7 @@ type ProductRow = {
   unit: string | null;
   package_unit: string | null;
   units_per_package: number | string | null;
-  buying_price: number | string | null;
+  buying_price?: number | string | null;
   selling_price: number | string | null;
   created_at: string | null;
 };
@@ -185,8 +205,20 @@ function ProductForm() {
   const productId =
     searchParams.get("productId");
 
+  const [currentUser, setCurrentUser] =
+    useState<User | null>(() =>
+      getCurrentUser(),
+    );
+
   const [products, setProducts] =
     useState<Product[]>([]);
+
+  const [
+    packagingConfigs,
+    setPackagingConfigs,
+  ] = useState<
+    Record<string, PackagingConfig>
+  >({});
 
   const [productsLoaded, setProductsLoaded] =
     useState(false);
@@ -233,6 +265,56 @@ function ProductForm() {
   const isEditing =
     Boolean(productId);
 
+  const canCreateProduct = useMemo(
+    () =>
+      currentUser
+        ? hasPermission(
+            currentUser.role,
+            "products.create",
+            currentUser.permissions,
+          )
+        : false,
+    [currentUser],
+  );
+
+  const canEditProduct = useMemo(
+    () =>
+      currentUser
+        ? hasPermission(
+            currentUser.role,
+            "products.edit",
+            currentUser.permissions,
+          )
+        : false,
+    [currentUser],
+  );
+
+  const canReceiveStock = useMemo(
+    () =>
+      currentUser
+        ? hasPermission(
+            currentUser.role,
+            "stock.receive",
+            currentUser.permissions,
+          ) || canCreateProduct
+        : false,
+    [currentUser, canCreateProduct],
+  );
+
+  const canUpdatePricesOnStockReceive =
+    canEditProduct;
+
+  const canViewBuyingPrice = useMemo(
+    () =>
+      currentUser
+        ? canViewFinancialCosts(
+            currentUser.role,
+            currentUser.permissions,
+          )
+        : false,
+    [currentUser],
+  );
+
   /* =====================================================
      LOAD PRODUCTS
   ===================================================== */
@@ -244,7 +326,16 @@ function ProductForm() {
       setProductsLoaded(false);
       setError("");
 
+      const hydratedUser =
+        (await hydrateCurrentUser()) ??
+        getCurrentUser();
+
+      if (!cancelled) {
+        setCurrentUser(hydratedUser);
+      }
+
       const businessId =
+        hydratedUser?.businessId ??
         getCurrentBusinessId();
 
       if (!businessId) {
@@ -260,42 +351,26 @@ function ProductForm() {
       }
 
       try {
-        const {
-          data,
-          error: fetchError,
-        } = await supabase
-          .from("products")
-          .select(
-            `
-              id,
-              business_id,
-              name,
-              barcode,
-              category,
-              quantity,
-              unit,
-              package_unit,
-              units_per_package,
-              buying_price,
-              selling_price,
-              created_at
-            `,
-          )
-          .eq(
-            "business_id",
-            businessId,
-          )
-          .order(
-            "created_at",
-            {
-              ascending: false,
-            },
-          );
+        const data = await fetchBusinessProducts(businessId);
 
-        if (fetchError) {
-          throw new Error(
-            fetchError.message,
-          );
+        let loadedPackagingMap: Record<
+          string,
+          PackagingConfig
+        > = {};
+
+        try {
+          const loadedConfigs =
+            await loadPackagingConfigsFromSupabase(
+              businessId,
+            );
+
+          for (const cfg of loadedConfigs) {
+            loadedPackagingMap[
+              cfg.productId
+            ] = cfg;
+          }
+        } catch {
+          loadedPackagingMap = {};
         }
 
         if (!cancelled) {
@@ -306,11 +381,16 @@ function ProductForm() {
             rows.map(mapProductRow),
           );
 
+          setPackagingConfigs(
+            loadedPackagingMap,
+          );
+
           setProductsLoaded(true);
         }
       } catch (loadError) {
         if (!cancelled) {
           setProducts([]);
+          setPackagingConfigs({});
 
           setError(
             loadError instanceof Error
@@ -332,6 +412,118 @@ function ProductForm() {
     };
   }, []);
 
+  const resolveProductPackaging = useCallback(
+    (
+      product: Product,
+    ): {
+      units: {
+        unit: ProductUnit;
+        factor: number;
+      }[];
+      defaultPackageUnit: ProductUnit;
+      defaultUnitsPerPackage: number;
+    } => {
+      const config =
+        packagingConfigs[product.id];
+
+      const factorMap = new Map<
+        ProductUnit,
+        number
+      >([[product.unit, 1]]);
+
+      const legacyPkgUnit =
+        getPackageUnit(product);
+      const legacyPkgFactor =
+        getUnitsPerPackage(product);
+
+      if (
+        legacyPkgUnit &&
+        legacyPkgUnit !== product.unit &&
+        Number.isFinite(legacyPkgFactor) &&
+        legacyPkgFactor > 0
+      ) {
+        factorMap.set(
+          legacyPkgUnit,
+          legacyPkgFactor,
+        );
+      }
+
+      if (
+        config &&
+        config.baseUnit === product.unit
+      ) {
+        for (const [
+          rawUnit,
+          rawFactor,
+        ] of Object.entries(
+          config.factors,
+        )) {
+          const numericFactor =
+            Number(rawFactor);
+
+          if (
+            isProductUnit(rawUnit) &&
+            Number.isFinite(
+              numericFactor,
+            ) &&
+            numericFactor > 0
+          ) {
+            factorMap.set(
+              rawUnit,
+               rawUnit === product.unit
+                ? 1
+                : numericFactor,
+            );
+          }
+        }
+      }
+
+      const units = Array.from(
+        factorMap.entries(),
+      ).map(([u, f]) => ({
+        unit: u,
+        factor: f,
+      }));
+
+      let defaultPackageUnit =
+        legacyPkgUnit;
+
+      if (
+        defaultPackageUnit ===
+        product.unit
+      ) {
+        const configuredNonBase =
+          units.find(
+            (item) =>
+              item.unit !==
+                product.unit &&
+              item.factor > 0,
+          );
+
+        if (configuredNonBase) {
+          defaultPackageUnit =
+            configuredNonBase.unit;
+        }
+      }
+
+      const defaultUnitsPerPackage =
+        factorMap.get(
+          defaultPackageUnit,
+        ) ??
+        (defaultPackageUnit ===
+        product.unit
+          ? 1
+          : legacyPkgFactor);
+
+      return {
+        units,
+        defaultPackageUnit,
+        defaultUnitsPerPackage,
+      };
+    },
+    [packagingConfigs],
+  );
+
   const productToEdit =
     productId
       ? products.find(
@@ -345,70 +537,74 @@ function ProductForm() {
   ===================================================== */
 
   useEffect(() => {
-    if (!productToEdit) {
-      if (!productId) {
-        setBarcode("");
-        setProductName("");
-        setCategory("");
-        setQuantity("");
-        setUnit("Piece");
-        setPackageUnit("Piece");
-        setUnitsPerPackage("1");
-        setBuyingPrice("");
-        setSellingPrice("");
+    void Promise.resolve().then(() => {
+      if (!productToEdit) {
+        if (!productId) {
+          setBarcode("");
+          setProductName("");
+          setCategory("");
+          setQuantity("");
+          setUnit("Piece");
+          setPackageUnit("Piece");
+          setUnitsPerPackage("1");
+          setBuyingPrice("");
+          setSellingPrice("");
+        }
+
+        return;
       }
 
-      return;
-    }
-
-    setBarcode(
-      String(
-        productToEdit.barcode ?? "",
-      ),
-    );
-
-    setProductName(
-      productToEdit.name,
-    );
-
-    setCategory(
-      productToEdit.category,
-    );
-
-    setQuantity("");
-
-    setUnit(
-      productToEdit.unit,
-    );
-
-    setPackageUnit(
-      getPackageUnit(
-        productToEdit,
-      ),
-    );
-
-    setUnitsPerPackage(
-      String(
-        getUnitsPerPackage(
+      const resolved =
+        resolveProductPackaging(
           productToEdit,
+        );
+
+      setBarcode(
+        String(
+          productToEdit.barcode ?? "",
         ),
-      ),
-    );
+      );
 
-    setBuyingPrice(
-      String(
-        productToEdit.buyingPrice,
-      ),
-    );
+      setProductName(
+        productToEdit.name,
+      );
 
-    setSellingPrice(
-      String(
-        productToEdit.sellingPrice,
-      ),
-    );
+      setCategory(
+        productToEdit.category,
+      );
+
+      setQuantity("");
+
+      setUnit(
+        productToEdit.unit,
+      );
+
+      setPackageUnit(
+        resolved.defaultPackageUnit,
+      );
+
+      setUnitsPerPackage(
+        String(
+          resolved.defaultUnitsPerPackage,
+        ),
+      );
+
+      setBuyingPrice(
+        String(
+          productToEdit.buyingPrice,
+        ),
+      );
+
+      setSellingPrice(
+        String(
+          productToEdit.sellingPrice,
+        ),
+      );
+    });
   }, [
     productToEdit,
     productId,
+    resolveProductPackaging,
   ]);
 
   /* =====================================================
@@ -534,61 +730,144 @@ function ProductForm() {
         !isEditing,
     );
 
+  const existingProductPackaging =
+    useMemo(() => {
+      if (!existingProduct) {
+        return null;
+      }
+
+      return resolveProductPackaging(
+        existingProduct,
+      );
+    }, [
+      existingProduct,
+      resolveProductPackaging,
+    ]);
+
+  const existingProductUnits =
+    useMemo(
+      () =>
+        existingProductPackaging?.units ??
+        [],
+      [existingProductPackaging],
+    );
+
+  const activeStockUnit: ProductUnit =
+    useMemo(() => {
+      if (!existingProduct) {
+        return packageUnit;
+      }
+
+      if (
+        existingProductUnits.some(
+          (item) =>
+            item.unit === packageUnit,
+        )
+      ) {
+        return packageUnit;
+      }
+
+      return (
+        existingProductPackaging?.defaultPackageUnit ??
+        getPackageUnit(existingProduct)
+      );
+    }, [
+      existingProduct,
+      existingProductUnits,
+      existingProductPackaging,
+      packageUnit,
+    ]);
+
+  const activeStockUnitFactor =
+    useMemo(() => {
+      if (!existingProduct) {
+        return 1;
+      }
+
+      const matched =
+        existingProductUnits.find(
+          (item) =>
+            item.unit ===
+            activeStockUnit,
+        );
+
+      if (matched) {
+        return matched.factor;
+      }
+
+      return activeStockUnit ===
+        existingProduct.unit
+        ? 1
+        : getUnitsPerPackage(
+            existingProduct,
+          );
+    }, [
+      existingProduct,
+      existingProductUnits,
+      activeStockUnit,
+    ]);
+
   /* =====================================================
      AUTOMATICALLY FILL EXISTING PRODUCT INFORMATION
   ===================================================== */
 
   useEffect(() => {
-    if (!existingProduct) {
-      return;
-    }
+    void Promise.resolve().then(() => {
+      if (!existingProduct) {
+        return;
+      }
 
-    setProductName(
-      existingProduct.name,
-    );
+      const resolved =
+        resolveProductPackaging(
+          existingProduct,
+        );
 
-    if (existingProduct.barcode) {
-      setBarcode(
+      setProductName(
+        existingProduct.name,
+      );
+
+      if (existingProduct.barcode) {
+        setBarcode(
+          String(
+            existingProduct.barcode,
+          ),
+        );
+      }
+
+      setCategory(
+        existingProduct.category,
+      );
+
+      setUnit(
+        existingProduct.unit,
+      );
+
+      setPackageUnit(
+        resolved.defaultPackageUnit,
+      );
+
+      setUnitsPerPackage(
         String(
-          existingProduct.barcode,
+          resolved.defaultUnitsPerPackage,
         ),
       );
-    }
 
-    setCategory(
-      existingProduct.category,
-    );
-
-    setUnit(
-      existingProduct.unit,
-    );
-
-    setPackageUnit(
-      getPackageUnit(
-        existingProduct,
-      ),
-    );
-
-    setUnitsPerPackage(
-      String(
-        getUnitsPerPackage(
-          existingProduct,
+      setBuyingPrice(
+        String(
+          existingProduct.buyingPrice,
         ),
-      ),
-    );
+      );
 
-    setBuyingPrice(
-      String(
-        existingProduct.buyingPrice,
-      ),
-    );
-
-    setSellingPrice(
-      String(
-        existingProduct.sellingPrice,
-      ),
-    );
-  }, [existingProduct]);
+      setSellingPrice(
+        String(
+          existingProduct.sellingPrice,
+        ),
+      );
+    });
+  }, [
+    existingProduct,
+    resolveProductPackaging,
+  ]);
 
   /* =====================================================
      BARCODE SCANNER
@@ -638,6 +917,11 @@ function ProductForm() {
       );
 
     if (foundProduct) {
+      const resolved =
+        resolveProductPackaging(
+          foundProduct,
+        );
+
       setProductName(
         foundProduct.name,
       );
@@ -651,16 +935,12 @@ function ProductForm() {
       );
 
       setPackageUnit(
-        getPackageUnit(
-          foundProduct,
-        ),
+        resolved.defaultPackageUnit,
       );
 
       setUnitsPerPackage(
         String(
-          getUnitsPerPackage(
-            foundProduct,
-          ),
+          resolved.defaultUnitsPerPackage,
         ),
       );
 
@@ -821,6 +1101,20 @@ function ProductForm() {
        =================================================== */
 
     if (existingProduct) {
+      if (!canReceiveStock) {
+        setError(
+          "You do not have permission to receive stock for existing products.",
+        );
+
+        return;
+      }
+
+      const stockUnit =
+        activeStockUnit;
+
+      const conversionFactor =
+        activeStockUnitFactor;
+
       if (
         !Number.isFinite(
           enteredQuantity,
@@ -828,26 +1122,11 @@ function ProductForm() {
         enteredQuantity <= 0
       ) {
         setError(
-          `Enter a quantity greater than 0 in ${getPackageUnit(
-            existingProduct,
-          )}.`,
+          `Enter a quantity greater than 0 in ${stockUnit}.`,
         );
 
         return;
       }
-
-      const stockUnit =
-        getPackageUnit(
-          existingProduct,
-        );
-
-      const conversionFactor =
-        stockUnit ===
-        existingProduct.unit
-          ? 1
-          : getUnitsPerPackage(
-              existingProduct,
-            );
 
       const baseQuantity =
         enteredQuantity *
@@ -889,6 +1168,9 @@ function ProductForm() {
 
             p_movement_type:
               "receive",
+
+            p_idempotency_key:
+              createClientIdempotencyKey("product-receive"),
           },
         );
 
@@ -931,10 +1213,73 @@ function ProductForm() {
           );
         }
 
-        const updatedProduct =
+        let updatedProduct =
           mapProductRow(
             rpcResult.product,
           );
+
+        if (
+          canUpdatePricesOnStockReceive &&
+          Number.isFinite(
+            enteredBuyingPrice,
+          ) &&
+          enteredBuyingPrice >= 0 &&
+          Number.isFinite(
+            enteredSellingPrice,
+          ) &&
+          enteredSellingPrice >= 0 &&
+          (enteredBuyingPrice !==
+            existingProduct.buyingPrice ||
+            enteredSellingPrice !==
+              existingProduct.sellingPrice)
+        ) {
+          const {
+            data: priceRow,
+            error: priceError,
+          } = await supabase
+            .from("products")
+            .update({
+              buying_price:
+                enteredBuyingPrice,
+              selling_price:
+                enteredSellingPrice,
+            })
+            .eq(
+              "id",
+              existingProduct.id,
+            )
+            .eq(
+              "business_id",
+              businessId,
+            )
+            .select(
+              `
+                id,
+                business_id,
+                name,
+                barcode,
+                category,
+                quantity,
+                unit,
+                package_unit,
+                units_per_package,
+                selling_price,
+                created_at
+              `,
+            )
+            .single();
+
+          if (
+            !priceError &&
+            priceRow
+          ) {
+            updatedProduct =
+              mapProductRow({
+                ...(priceRow as ProductRow),
+                buying_price: enteredBuyingPrice,
+              });
+          }
+        }
 
         const quantityText =
           `${enteredQuantity} ${stockUnit}${
@@ -992,6 +1337,14 @@ function ProductForm() {
        =================================================== */
 
     if (productId) {
+      if (!canEditProduct) {
+        setError(
+          "You do not have permission to edit products.",
+        );
+
+        return;
+      }
+
       if (!productToEdit) {
         setError(
           "This product no longer exists.",
@@ -1058,10 +1411,6 @@ function ProductForm() {
               cleanBarcode,
             category:
               cleanCategory,
-            quantity:
-              productToEdit.quantity,
-            unit:
-              productToEdit.unit,
             package_unit:
               packageUnit,
             units_per_package:
@@ -1090,7 +1439,6 @@ function ProductForm() {
               unit,
               package_unit,
               units_per_package,
-              buying_price,
               selling_price,
               created_at
             `,
@@ -1108,6 +1456,61 @@ function ProductForm() {
         if (!updatedRows) {
           throw new Error(
             "This product could not be updated. Please try again.",
+          );
+        }
+
+        const existingCfg =
+          packagingConfigs[productId];
+
+        const mergedEditFactors: PackagingFactors =
+          {
+            ...(existingCfg &&
+            existingCfg.baseUnit ===
+              productToEdit.unit
+              ? existingCfg.factors
+              : {}),
+            [productToEdit.unit]: 1,
+          };
+
+        if (
+          packageUnit &&
+          Number.isFinite(
+            finalUnitsPerPackage,
+          ) &&
+          finalUnitsPerPackage > 0
+        ) {
+          mergedEditFactors[
+            packageUnit
+          ] =
+            packageUnit ===
+            productToEdit.unit
+              ? 1
+              : finalUnitsPerPackage;
+        }
+
+        try {
+          const savedCfg =
+            await savePackagingConfigToSupabase(
+              businessId,
+              {
+                productId,
+                baseUnit:
+                  productToEdit.unit,
+                factors:
+                  mergedEditFactors,
+                updatedAt:
+                  new Date().toISOString(),
+              },
+            );
+
+          setPackagingConfigs((prev) => ({
+            ...prev,
+            [productId]: savedCfg,
+          }));
+        } catch (pkgErr) {
+          console.warn(
+            "Could not sync packaging config on update:",
+            pkgErr,
           );
         }
 
@@ -1137,6 +1540,14 @@ function ProductForm() {
     /* ===================================================
        NEW PRODUCT
        =================================================== */
+
+    if (!canCreateProduct) {
+      setError(
+        "You do not have permission to create new products. Scan a barcode or enter an existing product name to receive stock.",
+      );
+
+      return;
+    }
 
     if (!cleanCategory) {
       setError(
@@ -1252,7 +1663,6 @@ function ProductForm() {
             unit,
             package_unit,
             units_per_package,
-            buying_price,
             selling_price,
             created_at
           `,
@@ -1273,15 +1683,134 @@ function ProductForm() {
         );
       }
 
-      /*
-       * The product itself is created with its initial quantity.
-       *
-       * We do not call record_stock_movement here because
-       * the product does not yet exist before this INSERT.
-       *
-       * Initial stock history can be handled separately in
-       * the database migration/reconciliation step.
-       */
+      const createdProductId =
+        String(insertedProduct.id);
+
+      const newFactors: PackagingFactors =
+        {
+          [unit]: 1,
+        };
+
+      if (
+        packageUnit &&
+        Number.isFinite(
+          finalUnitsPerPackage,
+        ) &&
+        finalUnitsPerPackage > 0
+      ) {
+        newFactors[packageUnit] =
+          packageUnit === unit
+            ? 1
+            : finalUnitsPerPackage;
+      }
+
+      try {
+        const savedCfg =
+          await savePackagingConfigToSupabase(
+            businessId,
+            {
+              productId:
+                createdProductId,
+              baseUnit: unit,
+              factors: newFactors,
+              updatedAt:
+                new Date().toISOString(),
+            },
+          );
+
+        setPackagingConfigs((prev) => ({
+          ...prev,
+          [createdProductId]:
+            savedCfg,
+        }));
+      } catch (pkgErr) {
+        console.warn(
+          "Could not sync packaging config on create:",
+          pkgErr,
+        );
+      }
+
+      if (baseQuantity > 0) {
+        try {
+          const {
+            data: stockRows,
+            error: stockCheckError,
+          } = await supabase.rpc(
+            "get_business_stock",
+            {
+              p_business_id:
+                businessId,
+            },
+          );
+
+          if (
+            !stockCheckError &&
+            Array.isArray(stockRows)
+          ) {
+            const matchedStockRow = (
+              stockRows as Array<{
+                id?: string;
+                product_id?: string;
+                quantity?:
+                  | number
+                  | string
+                  | null;
+              }>
+            ).find(
+              (row) =>
+                (row.id ??
+                  row.product_id) ===
+                createdProductId,
+            );
+
+            const calculatedStock =
+              matchedStockRow
+                ? toNumber(
+                    matchedStockRow.quantity,
+                    0,
+                  )
+                : 0;
+
+            if (
+              matchedStockRow &&
+              calculatedStock === 0
+            ) {
+              const {
+                error:
+                  initialMovementError,
+              } = await supabase.rpc(
+                "record_stock_movement",
+                {
+                  p_business_id:
+                    businessId,
+                  p_product_id:
+                    createdProductId,
+                  p_quantity_change:
+                    baseQuantity,
+                  p_reason:
+                    "Initial stock",
+                  p_movement_type:
+                    "receive",
+                  p_idempotency_key:
+                    createClientIdempotencyKey("product-init"),
+                },
+              );
+
+              if (initialMovementError) {
+                console.warn(
+                  "Initial stock movement failed:",
+                  initialMovementError,
+                );
+              }
+            }
+          }
+        } catch (stockSyncErr) {
+          console.warn(
+            "Initial stock movement check failed:",
+            stockSyncErr,
+          );
+        }
+      }
 
       router.push(
         "/products",
@@ -1647,11 +2176,7 @@ function ProductForm() {
                         </p>
 
                         <p className="mt-1 font-bold text-blue-950">
-                          {
-                            getPackageUnit(
-                              existingProduct,
-                            )
-                          }
+                          {activeStockUnit}
                         </p>
                       </div>
 
@@ -1662,16 +2187,10 @@ function ProductForm() {
 
                         <p className="mt-1 font-bold text-blue-950">
                           1{" "}
-                          {
-                            getPackageUnit(
-                              existingProduct,
-                            )
-                          }{" "}
+                          {activeStockUnit}{" "}
                           ={" "}
                           {
-                            getUnitsPerPackage(
-                              existingProduct,
-                            )
+                            activeStockUnitFactor
                           }{" "}
                           {
                             existingProduct.unit
@@ -1692,11 +2211,7 @@ function ProductForm() {
                     <p className="mt-1 text-sm text-gray-600">
                       Enter the number of{" "}
                       <strong>
-                        {
-                          getPackageUnit(
-                            existingProduct,
-                          )
-                        }
+                        {activeStockUnit}
                       </strong>{" "}
                       you received.
                     </p>
@@ -1724,13 +2239,47 @@ function ProductForm() {
                           Unit
                         </p>
 
-                        <p className="text-lg font-bold text-gray-900">
-                          {
-                            getPackageUnit(
-                              existingProduct,
-                            )
-                          }
-                        </p>
+                        {existingProductUnits.length >
+                        1 ? (
+                          <select
+                            aria-label="Receive stock unit"
+                            className="mt-1 rounded-lg border border-gray-300 bg-white px-2 py-1 text-base font-bold text-gray-900 outline-none focus:border-black"
+                            value={
+                              activeStockUnit
+                            }
+                            onChange={(
+                              event,
+                            ) =>
+                              setPackageUnit(
+                                event.target
+                                  .value as ProductUnit,
+                              )
+                            }
+                          >
+                            {existingProductUnits.map(
+                              (item) => (
+                                <option
+                                  key={
+                                    item.unit
+                                  }
+                                  value={
+                                    item.unit
+                                  }
+                                >
+                                  {
+                                    item.unit
+                                  }
+                                </option>
+                              ),
+                            )}
+                          </select>
+                        ) : (
+                          <p className="text-lg font-bold text-gray-900">
+                            {
+                              activeStockUnit
+                            }
+                          </p>
+                        )}
                       </div>
                     </div>
 
@@ -1745,15 +2294,11 @@ function ProductForm() {
                           <p className="mt-1 text-xl font-bold text-blue-950">
                             {quantity}{" "}
                             {
-                              getPackageUnit(
-                                existingProduct,
-                              )
+                              activeStockUnit
                             }{" "}
                             ×{" "}
                             {
-                              getUnitsPerPackage(
-                                existingProduct,
-                              )
+                              activeStockUnitFactor
                             }{" "}
                             {
                               existingProduct.unit
@@ -1762,9 +2307,7 @@ function ProductForm() {
                             {Number(
                               quantity,
                             ) *
-                              getUnitsPerPackage(
-                                existingProduct,
-                              )}{" "}
+                              activeStockUnitFactor}{" "}
                             {
                               existingProduct.unit
                             }
@@ -2117,33 +2660,99 @@ function ProductForm() {
                     Existing product prices
                   </p>
 
-                  <div className="mt-3 grid grid-cols-2 gap-4">
-                    <div>
-                      <p className="text-xs text-gray-500">
-                        Buying
-                      </p>
+                  {canUpdatePricesOnStockReceive ? (
+                    <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                      <div>
+                        <label
+                          className="block text-xs font-semibold text-gray-600"
+                          htmlFor="existingBuyingPrice"
+                        >
+                          Buying Price (RWF)
+                        </label>
 
-                      <p className="text-lg font-bold text-gray-900">
-                        {
-                          existingProduct.buyingPrice
-                        }{" "}
-                        RWF
-                      </p>
+                        <input
+                          className="mt-1.5 h-12 w-full rounded-xl border border-gray-300 bg-white px-3 text-base font-semibold text-gray-900 outline-none focus:border-black focus:ring-2 focus:ring-gray-200"
+                          id="existingBuyingPrice"
+                          min="0"
+                          onChange={(event) =>
+                            setBuyingPrice(
+                              event.target.value,
+                            )
+                          }
+                          step="any"
+                          type="number"
+                          value={buyingPrice}
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          className="block text-xs font-semibold text-gray-600"
+                          htmlFor="existingSellingPrice"
+                        >
+                          Selling Price (RWF)
+                        </label>
+
+                        <input
+                          className="mt-1.5 h-12 w-full rounded-xl border border-gray-300 bg-white px-3 text-base font-semibold text-gray-900 outline-none focus:border-black focus:ring-2 focus:ring-gray-200"
+                          id="existingSellingPrice"
+                          min="0"
+                          onChange={(event) =>
+                            setSellingPrice(
+                              event.target.value,
+                            )
+                          }
+                          step="any"
+                          type="number"
+                          value={sellingPrice}
+                        />
+                      </div>
                     </div>
+                  ) : (
+                    <div className="mt-3 grid grid-cols-2 gap-4">
+                      {canViewBuyingPrice && (
+                        <div>
+                          <p className="text-xs text-gray-500">
+                            Buying
+                          </p>
 
-                    <div>
-                      <p className="text-xs text-gray-500">
-                        Selling
-                      </p>
+                          <p className="text-lg font-bold text-gray-900">
+                            {
+                              existingProduct.buyingPrice
+                            }{" "}
+                            RWF
+                          </p>
+                        </div>
+                      )}
 
-                      <p className="text-lg font-bold text-gray-900">
-                        {
-                          existingProduct.sellingPrice
-                        }{" "}
-                        RWF
-                      </p>
+                      <div>
+                        <p className="text-xs text-gray-500">
+                          Selling
+                        </p>
+
+                        <p className="text-lg font-bold text-gray-900">
+                          {
+                            existingProduct.sellingPrice
+                          }{" "}
+                          RWF
+                        </p>
+                      </div>
                     </div>
-                  </div>
+                  )}
+                </div>
+              )}
+
+            {!isEditing &&
+              !isExistingProductMode &&
+              productsLoaded &&
+              !canCreateProduct && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+                  <p className="font-semibold">
+                    Stock Receive Only
+                  </p>
+                  <p className="mt-1">
+                    Your account can receive stock for existing products, but cannot create new products. Scan a product barcode or enter an existing product name above to add stock.
+                  </p>
                 </div>
               )}
 
@@ -2195,7 +2804,14 @@ function ProductForm() {
                   isSaving ||
                   identifierConflict ||
                   (duplicateName &&
-                    !barcodeMatch)
+                    !barcodeMatch) ||
+                  (isEditing &&
+                    !canEditProduct) ||
+                  (isExistingProductMode &&
+                    !canReceiveStock) ||
+                  (!isEditing &&
+                    !isExistingProductMode &&
+                    !canCreateProduct)
                 }
                 type="submit"
               >
@@ -2219,17 +2835,37 @@ function ProductForm() {
   );
 }
 
+function ModeGuardedProductForm() {
+  const searchParams =
+    useSearchParams();
+  const productId =
+    searchParams.get("productId");
+
+  return (
+    <PermissionGuard
+      permission={
+        productId
+          ? "products.edit"
+          : [
+              "products.create",
+              "stock.receive",
+            ]
+      }
+    >
+      <ProductForm />
+    </PermissionGuard>
+  );
+}
+
 function ProtectedProductForm() {
   return (
-    <PermissionGuard permission="products.create">
-      <Suspense
-        fallback={
-          <AddProductFallback />
-        }
-      >
-        <ProductForm />
-      </Suspense>
-    </PermissionGuard>
+    <Suspense
+      fallback={
+        <AddProductFallback />
+      }
+    >
+      <ModeGuardedProductForm />
+    </Suspense>
   );
 }
 

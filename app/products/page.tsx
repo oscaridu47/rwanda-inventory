@@ -4,16 +4,24 @@ import Link from "next/link";
 import {
   useCallback,
   useEffect,
+  useMemo,
   useState,
 } from "react";
 
 import PermissionGuard from "@/app/components/PermissionGuard";
 import {
   getCurrentBusinessId,
+  getCurrentUser,
+  hydrateCurrentUser,
+  type User,
 } from "@/app/lib/auth";
 import {
+  canViewFinancialCosts,
+  hasPermission,
+} from "@/app/lib/permissions";
+import { fetchBusinessProducts } from "@/app/lib/secure-queries";
+import {
   isProductUnit,
-  productUnits,
   type Product,
   type ProductUnit,
 } from "@/app/lib/products";
@@ -36,7 +44,7 @@ type ProductRow = {
   unit: string | null;
   package_unit: string | null;
   units_per_package: number | string | null;
-  buying_price: number | string | null;
+  buying_price?: number | string | null;
   selling_price: number | string | null;
   created_at: string | null;
 };
@@ -118,6 +126,9 @@ function mapProductRow(
 }
 
 function ProductsContent() {
+  const [currentUser, setCurrentUser] =
+    useState<User | null>(null);
+
   const [products, setProducts] =
     useState<Product[]>([]);
 
@@ -130,11 +141,68 @@ function ProductsContent() {
   const [error, setError] =
     useState("");
 
+  const canCreateProduct = useMemo(
+    () =>
+      currentUser
+        ? hasPermission(
+            currentUser.role,
+            "products.create",
+            currentUser.permissions,
+          )
+        : false,
+    [currentUser],
+  );
+
+  const canEditProduct = useMemo(
+    () =>
+      currentUser
+        ? hasPermission(
+            currentUser.role,
+            "products.edit",
+            currentUser.permissions,
+          )
+        : false,
+    [currentUser],
+  );
+
+  const canDeleteProduct = useMemo(
+    () =>
+      currentUser
+        ? hasPermission(
+            currentUser.role,
+            "products.delete",
+            currentUser.permissions,
+          )
+        : false,
+    [currentUser],
+  );
+
+  const canViewBuyingPrice = useMemo(
+    () =>
+      currentUser
+        ? canViewFinancialCosts(
+            currentUser.role,
+            currentUser.permissions,
+          )
+        : false,
+    [currentUser],
+  );
+
+  const hasAnyRowAction =
+    canEditProduct || canDeleteProduct;
+
   const loadProducts =
     useCallback(async () => {
       setError("");
 
+      const hydratedUser =
+        (await hydrateCurrentUser()) ??
+        getCurrentUser();
+
+      setCurrentUser(hydratedUser);
+
       const businessId =
+        hydratedUser?.businessId ??
         getCurrentBusinessId();
 
       if (!businessId) {
@@ -155,43 +223,7 @@ function ProductsContent() {
          *
          * Supabase RLS is still the real security boundary.
          */
-        const {
-          data,
-          error: fetchError,
-        } = await supabase
-          .from("products")
-          .select(
-            `
-              id,
-              business_id,
-              name,
-              barcode,
-              category,
-              quantity,
-              unit,
-              package_unit,
-              units_per_package,
-              buying_price,
-              selling_price,
-              created_at
-            `,
-          )
-          .eq(
-            "business_id",
-            businessId,
-          )
-          .order(
-            "created_at",
-            {
-              ascending: false,
-            },
-          );
-
-        if (fetchError) {
-          throw new Error(
-            fetchError.message,
-          );
-        }
+        const data = await fetchBusinessProducts(businessId);
 
         const mappedProducts =
           ((data ?? []) as ProductRow[]).map(
@@ -215,7 +247,9 @@ function ProductsContent() {
     }, []);
 
   useEffect(() => {
-    void loadProducts();
+    void Promise.resolve().then(
+      () => loadProducts(),
+    );
 
     /*
      * Refresh when the user returns to this page/window.
@@ -244,6 +278,13 @@ function ProductsContent() {
   ) {
     setError("");
 
+    if (!canDeleteProduct) {
+      setError(
+        "You do not have permission to delete products.",
+      );
+      return;
+    }
+
     const shouldDelete =
       window.confirm(
         `Delete "${product.name}"? This action cannot be undone.`,
@@ -254,6 +295,7 @@ function ProductsContent() {
     }
 
     const businessId =
+      currentUser?.businessId ??
       getCurrentBusinessId();
 
     if (!businessId) {
@@ -326,12 +368,14 @@ function ProductsContent() {
               Dashboard
             </Link>
 
-            <Link
-              href="/products/add"
-              className="rounded-lg bg-black px-5 py-3 font-medium text-white hover:bg-gray-800"
-            >
-              Add Product
-            </Link>
+            {canCreateProduct && (
+              <Link
+                href="/products/add"
+                className="rounded-lg bg-black px-5 py-3 font-medium text-white hover:bg-gray-800"
+              >
+                Add Product
+              </Link>
+            )}
           </div>
         </div>
 
@@ -381,12 +425,14 @@ function ProductsContent() {
                   No products added yet.
                 </p>
 
-                <Link
-                  href="/products/add"
-                  className="mt-4 inline-block rounded-lg bg-black px-5 py-3 font-medium text-white hover:bg-gray-800"
-                >
-                  Add Your First Product
-                </Link>
+                {canCreateProduct && (
+                  <Link
+                    href="/products/add"
+                    className="mt-4 inline-block rounded-lg bg-black px-5 py-3 font-medium text-white hover:bg-gray-800"
+                  >
+                    Add Your First Product
+                  </Link>
+                )}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -409,17 +455,21 @@ function ProductsContent() {
                         Quantity
                       </th>
 
-                      <th className="px-3 py-3 font-medium">
-                        Buying Price
-                      </th>
+                      {canViewBuyingPrice && (
+                        <th className="px-3 py-3 font-medium">
+                          Buying Price
+                        </th>
+                      )}
 
                       <th className="px-3 py-3 font-medium">
                         Selling Price
                       </th>
 
-                      <th className="px-3 py-3 font-medium">
-                        Actions
-                      </th>
+                      {hasAnyRowAction && (
+                        <th className="px-3 py-3 font-medium">
+                          Actions
+                        </th>
+                      )}
                     </tr>
                   </thead>
 
@@ -447,11 +497,13 @@ function ProductsContent() {
                             {product.unit}
                           </td>
 
-                          <td className="px-3 py-4 text-gray-600">
-                            {currencyFormatter.format(
-                              product.buyingPrice,
-                            )}
-                          </td>
+                          {canViewBuyingPrice && (
+                            <td className="px-3 py-4 text-gray-600">
+                              {currencyFormatter.format(
+                                product.buyingPrice,
+                              )}
+                            </td>
+                          )}
 
                           <td className="px-3 py-4 text-gray-600">
                             {currencyFormatter.format(
@@ -459,35 +511,41 @@ function ProductsContent() {
                             )}
                           </td>
 
-                          <td className="px-3 py-4">
-                            <div className="flex items-center gap-3">
-                              <Link
-                                href={`/products/add?productId=${product.id}`}
-                                className="font-medium text-blue-700 hover:text-blue-900"
-                              >
-                                Edit
-                              </Link>
+                          {hasAnyRowAction && (
+                            <td className="px-3 py-4">
+                              <div className="flex items-center gap-3">
+                                {canEditProduct && (
+                                  <Link
+                                    href={`/products/add?productId=${product.id}`}
+                                    className="font-medium text-blue-700 hover:text-blue-900"
+                                  >
+                                    Edit
+                                  </Link>
+                                )}
 
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleDelete(
-                                    product,
-                                  )
-                                }
-                                disabled={
-                                  deletingId ===
-                                  product.id
-                                }
-                                className="font-medium text-red-700 hover:text-red-900 disabled:cursor-not-allowed disabled:opacity-50"
-                              >
-                                {deletingId ===
-                                product.id
-                                  ? "Deleting..."
-                                  : "Delete"}
-                              </button>
-                            </div>
-                          </td>
+                                {canDeleteProduct && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleDelete(
+                                        product,
+                                      )
+                                    }
+                                    disabled={
+                                      deletingId ===
+                                      product.id
+                                    }
+                                    className="font-medium text-red-700 hover:text-red-900 disabled:cursor-not-allowed disabled:opacity-50"
+                                  >
+                                    {deletingId ===
+                                    product.id
+                                      ? "Deleting..."
+                                      : "Delete"}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          )}
                         </tr>
                       ),
                     )}

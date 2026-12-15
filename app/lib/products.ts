@@ -85,6 +85,16 @@ export type NewProduct = Omit<
   "id" | "businessId" | "createdAt"
 >;
 
+export type ProductUnitInfo = Pick<
+  Product,
+  "unit" | "packageUnit" | "unitsPerPackage"
+>;
+
+export type ProductStockInfo = Pick<
+  Product,
+  "quantity" | "unit" | "packageUnit" | "unitsPerPackage"
+>;
+
 const emptyProducts: Product[] = [];
 
 let cachedSerializedProducts:
@@ -117,7 +127,7 @@ export function isProductUnit(
  * base unit.
  */
 export function getBaseUnit(
-  product: Product,
+  product: Pick<Product, "unit">,
 ): ProductUnit {
   return product.unit;
 }
@@ -129,7 +139,7 @@ export function getBaseUnit(
  * the base unit is used.
  */
 export function getPackageUnit(
-  product: Product,
+  product: Pick<Product, "unit" | "packageUnit">,
 ): ProductUnit {
   if (
     product.packageUnit &&
@@ -148,7 +158,7 @@ export function getPackageUnit(
  * Old products default to 1.
  */
 export function getUnitsPerPackage(
-  product: Product,
+  product: Pick<Product, "unitsPerPackage">,
 ): number {
   const value =
     product.unitsPerPackage;
@@ -304,7 +314,7 @@ export function getPackageQuantity(
  * "5 Kg"
  */
 export function formatProductStock(
-  product: Product,
+  product: ProductStockInfo,
 ): string {
   const quantity =
     product.quantity;
@@ -453,15 +463,6 @@ function normalizeStoredProduct(
     createdAt:
       product.createdAt,
   };
-}
-
-function isStoredProduct(
-  value: unknown,
-): value is Product {
-  return (
-    normalizeStoredProduct(value) !==
-    null
-  );
 }
 
 /**

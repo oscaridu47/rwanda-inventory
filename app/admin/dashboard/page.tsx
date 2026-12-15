@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -9,7 +10,7 @@ import {
 import { useRouter } from "next/navigation";
 
 import {
-  isPlatformAdmin,
+  resolveCurrentAuthState,
 } from "@/app/lib/auth";
 
 import { supabase } from "@/app/lib/supabase";
@@ -85,22 +86,19 @@ export default function AdminDashboardPage() {
       setError("");
 
       try {
-        const {
-          data: {
-            session,
-          },
-        } =
-          await supabase.auth.getSession();
+        const authState =
+          await resolveCurrentAuthState();
 
-        if (!session) {
+        if (
+          authState.status === "unauthenticated"
+        ) {
           router.replace("/auth");
           return;
         }
 
-        const admin =
-          await isPlatformAdmin();
-
-        if (!admin) {
+        if (
+          authState.status !== "platform_admin"
+        ) {
           router.replace("/");
           return;
         }
@@ -143,7 +141,9 @@ export default function AdminDashboardPage() {
     }, [router]);
 
   useEffect(() => {
-    void loadBusinesses();
+    void Promise.resolve().then(
+      () => loadBusinesses(),
+    );
   }, [loadBusinesses]);
 
   /*
@@ -673,9 +673,8 @@ export default function AdminDashboardPage() {
                         `reactivate:${business.id}`;
 
                       return (
-                        <tbody
+                        <Fragment
                           key={business.id}
-                          className="contents"
                         >
                           <tr
                             className={`transition hover:bg-slate-50 ${
@@ -962,7 +961,7 @@ export default function AdminDashboardPage() {
                               </td>
                             </tr>
                           )}
-                        </tbody>
+                        </Fragment>
                       );
                     },
                   )}

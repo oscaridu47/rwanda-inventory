@@ -8,6 +8,10 @@ import {
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
+import {
+  logout,
+  resolveCurrentAuthState,
+} from "@/app/lib/auth";
 import { supabase } from "@/app/lib/supabase";
 
 export default function RegisterPage() {
@@ -55,11 +59,38 @@ export default function RegisterPage() {
         }
 
         /*
-         * This page requires an authenticated
-         * Supabase account because the database
-         * function uses auth.uid().
+         * Verify session and current state through the central resolver.
          */
-        if (!session) {
+        const authState =
+          await resolveCurrentAuthState();
+
+        if (cancelled) {
+          return;
+        }
+
+        if (authState.status === "platform_admin") {
+          router.replace("/admin/dashboard");
+          return;
+        }
+
+        /*
+         * If this authenticated user already belongs to an
+         * existing business, redirect them directly to the
+         * dashboard instead of showing the registration form.
+         */
+        if (
+          authState.status === "authenticated" ||
+          authState.status === "pending_approval" ||
+          authState.status === "rejected" ||
+          authState.status === "suspended" ||
+          (authState.status === "error" &&
+            authState.user)
+        ) {
+          router.replace("/");
+          return;
+        }
+
+        if (authState.status === "unauthenticated") {
           setError(
             "Please sign in first before completing business registration.",
           );
@@ -67,7 +98,15 @@ export default function RegisterPage() {
           return;
         }
 
-        const user = session.user;
+        const user = session?.user;
+
+        if (!user) {
+          setError(
+            "Please sign in first before completing business registration.",
+          );
+          setLoading(false);
+          return;
+        }
 
         /*
          * Pre-fill email from the authenticated
@@ -124,7 +163,7 @@ export default function RegisterPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [router]);
 
   async function handleSubmit(
     event: FormEvent<HTMLFormElement>,
@@ -278,7 +317,7 @@ export default function RegisterPage() {
        * pending business does not immediately
        * enter the application before approval.
        */
-      await supabase.auth.signOut();
+      await logout();
 
       setSuccess(
         "Your business has been registered successfully and is now pending platform approval. You can sign in after the platform administrator approves your business.",
