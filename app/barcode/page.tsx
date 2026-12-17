@@ -3,8 +3,9 @@
 import Link from "next/link";
 import { useState } from "react";
 import BarcodeScanner from "../components/BarcodeScanner";
+import PermissionGuard from "../components/PermissionGuard";
 
-export default function BarcodePage() {
+function BarcodePageContent() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scannedBarcode, setScannedBarcode] = useState("");
 
@@ -90,5 +91,15 @@ export default function BarcodePage() {
         )}
       </div>
     </main>
+  );
+}
+
+export default function BarcodePage() {
+  return (
+    <PermissionGuard
+      permission={["products.view", "stock.view", "sales.create"]}
+    >
+      <BarcodePageContent />
+    </PermissionGuard>
   );
 }

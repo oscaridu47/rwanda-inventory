@@ -730,19 +730,12 @@ export async function resolveCurrentAuthState(): Promise<AuthResolutionResult> {
         sessionError
       )
     ) {
-      const fallbackUser =
-        getCurrentUser();
-
       return {
         status: "error",
-        user: fallbackUser,
-        business:
-          getCachedBusinessById(
-            fallbackUser?.businessId
-          ),
+        user: null,
+        business: null,
         message:
-          sessionError.message ||
-          "Unable to read authentication session.",
+          "Unable to verify your authentication session right now. Please check your connection and try again.",
       };
     }
 
@@ -754,9 +747,6 @@ export async function resolveCurrentAuthState(): Promise<AuthResolutionResult> {
       business: null,
     };
   }
-
-  const cachedUserForAuthId =
-    getUserById(authUser.id);
 
   /*
    * 1. Check trusted platform-administrator authorization.
@@ -837,32 +827,15 @@ export async function resolveCurrentAuthState(): Promise<AuthResolutionResult> {
 
   if (membershipError) {
     /*
-     * Never clear cache or redirect to /register on a database/network error.
+     * Fail closed: never grant UI authorization from unsigned localStorage
+     * when live membership verification fails.
      */
-    const usableCachedUser =
-      cachedUserForAuthId &&
-      cachedUserForAuthId.businessId &&
-      cachedUserForAuthId.active
-        ? cachedUserForAuthId
-        : null;
-
-    if (usableCachedUser && isBrowser()) {
-      localStorage.setItem(
-        SESSION_STORAGE_KEY,
-        usableCachedUser.id
-      );
-    }
-
     return {
       status: "error",
-      user: usableCachedUser,
-      business:
-        getCachedBusinessById(
-          usableCachedUser?.businessId
-        ),
+      user: null,
+      business: null,
       authUserId: authUser.id,
       message:
-        membershipError.message ||
         "Unable to verify business membership. Please check your connection and try again.",
     };
   }
@@ -908,17 +881,15 @@ export async function resolveCurrentAuthState(): Promise<AuthResolutionResult> {
     };
   }
 
-  /*
-   * Load profile using select("*") so optional columns never cause
-   * a missing-column error across schema versions.
-   */
   const {
     data: profileRecord,
     error: profileError,
   } =
     await supabase
       .from("profiles")
-      .select("*")
+      .select(
+        "id,full_name,username,email,role,permissions,business_id,active,created_at"
+      )
       .eq(
         "id",
         authUser.id
@@ -985,24 +956,13 @@ export async function resolveCurrentAuthState(): Promise<AuthResolutionResult> {
           new Date().toISOString(),
       };
     } else if (profileError) {
-      const usableCachedUser =
-        cachedUserForAuthId &&
-        cachedUserForAuthId.businessId &&
-        cachedUserForAuthId.active
-          ? cachedUserForAuthId
-          : null;
-
       return {
         status: "error",
-        user: usableCachedUser,
-        business:
-          getCachedBusinessById(
-            usableCachedUser?.businessId
-          ),
+        user: null,
+        business: null,
         authUserId: authUser.id,
         message:
-          profileError.message ||
-          "Unable to load user profile. Please try again.",
+          "Unable to load your account profile right now. Please try again.",
       };
     } else {
       /*
@@ -1021,22 +981,33 @@ export async function resolveCurrentAuthState(): Promise<AuthResolutionResult> {
     }
   }
 
-  /*
-   * Load business using select("*") so optional columns never break hydration.
-   * Even if loading the businesses row fails or is restricted by RLS,
-   * the user's membership in activeMembership.business_id is already confirmed.
-   */
   const {
     data: businessRecord,
+    error: businessError,
   } =
     await supabase
       .from("businesses")
-      .select("*")
+      .select(
+        "id,name,status,payment_status,plan,subscription_start_date,subscription_end_date,created_at,updated_at"
+      )
       .eq(
         "id",
         activeMembership.business_id
       )
       .maybeSingle();
+
+  if (businessError || !businessRecord) {
+    // Fail closed: never trust a stale localStorage business status/subscription
+    // when live business verification fails or returns no row.
+    return {
+      status: "error",
+      user: null,
+      business: null,
+      authUserId: authUser.id,
+      message:
+        "Unable to verify your business status right now. Please check your connection and try again.",
+    };
+  }
 
   const business =
     businessRecord as {
@@ -1049,7 +1020,7 @@ export async function resolveCurrentAuthState(): Promise<AuthResolutionResult> {
       subscription_end_date?: string | null;
       created_at?: string | null;
       updated_at?: string | null;
-    } | null;
+    };
 
   const permissions: Permission[] =
     Array.isArray(
@@ -1102,66 +1073,20 @@ export async function resolveCurrentAuthState(): Promise<AuthResolutionResult> {
       new Date().toISOString(),
   };
 
-  let cachedBusiness =
-    getCachedBusinessById(
-      activeMembership.business_id
-    );
-
-  if (business) {
-    cachedBusiness =
-      cacheSupabaseBusiness(
-        {
-          id: business.id,
-          name:
-            business.name ||
-            cachedBusiness?.businessName ||
-            "My Business",
-          status:
-            business.status ??
-            cachedBusiness?.status ??
-            "pending",
-          payment_status:
-            business.payment_status ??
-            cachedBusiness?.paymentStatus ??
-            "pending",
-          plan:
-            business.plan ??
-            cachedBusiness?.plan ??
-            "Basic",
-          subscription_start_date:
-            business.subscription_start_date ??
-            cachedBusiness?.subscriptionStartDate ??
-            null,
-          subscription_end_date:
-            business.subscription_end_date ??
-            cachedBusiness?.subscriptionEndDate ??
-            null,
-          created_at:
-            business.created_at ??
-            cachedBusiness?.createdAt ??
-            new Date().toISOString(),
-          updated_at:
-            business.updated_at ??
-            cachedBusiness?.updatedAt ??
-             null,
-        },
-        authUser.id
-      );
-  } else if (!cachedBusiness) {
-    cachedBusiness =
-      cacheSupabaseBusiness(
-        {
-          id: activeMembership.business_id,
-          name: "My Business",
-          status: "pending",
-          payment_status: "pending",
-          plan: "Basic",
-          created_at:
-            new Date().toISOString(),
-        },
-        authUser.id
-      );
-  }
+  const cachedBusiness = cacheSupabaseBusiness(
+    {
+      id: business.id,
+      name: business.name || "My Business",
+      status: business.status ?? "pending",
+      payment_status: business.payment_status ?? "pending",
+      plan: business.plan ?? "Basic",
+      subscription_start_date: business.subscription_start_date ?? null,
+      subscription_end_date: business.subscription_end_date ?? null,
+      created_at: business.created_at ?? new Date().toISOString(),
+      updated_at: business.updated_at ?? null,
+    },
+    authUser.id,
+  );
 
   cacheCurrentUser(user);
 
@@ -1273,7 +1198,9 @@ export async function getCurrentBusiness(): Promise<CachedBusiness | null> {
   } =
     await supabase
       .from("businesses")
-      .select("*")
+      .select(
+        "id, name, status, payment_status, plan, subscription_start_date, subscription_end_date, created_at, updated_at"
+      )
       .eq(
         "id",
         user.businessId
@@ -1297,9 +1224,7 @@ export async function getCurrentBusiness(): Promise<CachedBusiness | null> {
     error ||
     !business
   ) {
-    return getCachedBusinessById(
-      user.businessId
-    );
+    return null;
   }
 
   return cacheSupabaseBusiness(

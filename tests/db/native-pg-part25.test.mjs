@@ -115,7 +115,7 @@ export function assertApprovedLocalPgTarget(target) {
   return true;
 }
 
-function assertSafeLocalEnv() {
+function assertConfiguredEnvSafety() {
   if (CONFIGURED_HOST !== APPROVED_HOST) {
     throw new Error(`REFUSED: PGHOST must be exact '${APPROVED_HOST}' (received '${CONFIGURED_HOST}').`);
   }
@@ -125,6 +125,70 @@ function assertSafeLocalEnv() {
   if (CONFIGURED_ADMIN_USER !== "postgres") {
     throw new Error(`REFUSED: PGUSER must be 'postgres' (received '${CONFIGURED_ADMIN_USER}').`);
   }
+  if (PGPASSFILE_PATH) {
+    // Reject any PGPASSFILE stored inside the repository
+    const relToRepo = path.relative(ROOT, path.resolve(PGPASSFILE_PATH));
+    if (!relToRepo.startsWith("..") && !path.isAbsolute(relToRepo)) {
+      throw new Error("REFUSED: Credential file must NEVER reside inside the project repository.");
+    }
+  }
+}
+
+function evaluateLocalNativePgAvailability() {
+  if (process.env.PG_SKIP_LIVE_DB_TESTS === "1") {
+    return {
+      available: false,
+      reason: "NOT RUN — PG_SKIP_LIVE_DB_TESTS=1 explicitly set.",
+    };
+  }
+  if (
+    CONFIGURED_HOST !== APPROVED_HOST ||
+    !APPROVED_PORTS.has(CONFIGURED_PORT) ||
+    CONFIGURED_ADMIN_USER !== "postgres"
+  ) {
+    return {
+      available: false,
+      reason: "NOT RUN — Unsafe or unapproved PGHOST/PGPORT/PGUSER configuration.",
+    };
+  }
+  if (!fs.existsSync(PSQL_PATH) || !fs.existsSync(PG_ISREADY_PATH)) {
+    return {
+      available: false,
+      reason: `NOT RUN — Isolated local PostgreSQL ${EXPECTED_PG_MAJOR} binaries are unavailable on this host.`,
+    };
+  }
+  if (!PGPASSFILE_PATH || !fs.existsSync(PGPASSFILE_PATH)) {
+    return {
+      available: false,
+      reason: `NOT RUN — Isolated local PostgreSQL ${EXPECTED_PG_MAJOR} external PGPASSFILE is not configured on this host.`,
+    };
+  }
+  const relToRepo = path.relative(ROOT, path.resolve(PGPASSFILE_PATH));
+  if (!relToRepo.startsWith("..") && !path.isAbsolute(relToRepo)) {
+    return {
+      available: false,
+      reason: "NOT RUN — Refused PGPASSFILE inside repository.",
+    };
+  }
+  const ready = spawnSync(PG_ISREADY_PATH, ["-h", APPROVED_HOST, "-p", String(APPROVED_PORT)], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  if (ready.status !== 0) {
+    return {
+      available: false,
+      reason: `NOT RUN — Local PostgreSQL ${EXPECTED_PG_MAJOR} server at ${APPROVED_HOST}:${APPROVED_PORT} is not accepting connections.`,
+    };
+  }
+  return { available: true, reason: "" };
+}
+
+const LOCAL_NATIVE_PG = evaluateLocalNativePgAvailability();
+const hasLocalNativePg = LOCAL_NATIVE_PG.available;
+const NATIVE_PG_SKIP_REASON = LOCAL_NATIVE_PG.reason;
+
+function assertSafeLocalEnv() {
+  assertConfiguredEnvSafety();
   if (!fs.existsSync(PSQL_PATH)) {
     throw new Error(`PostgreSQL ${EXPECTED_PG_MAJOR} psql.exe not found at approved local path: ${PSQL_PATH}`);
   }
@@ -135,11 +199,6 @@ function assertSafeLocalEnv() {
     throw new Error(
       "FAIL-SAFE: Temporary local PGPASSFILE is missing. Provide a user-protected PGPASSFILE outside the repository before running local DB tests.",
     );
-  }
-  // Reject any PGPASSFILE stored inside the repository
-  const relToRepo = path.relative(ROOT, path.resolve(PGPASSFILE_PATH));
-  if (!relToRepo.startsWith("..") && !path.isAbsolute(relToRepo)) {
-    throw new Error("REFUSED: Credential file must NEVER reside inside the project repository.");
   }
   const ready = spawnSync(PG_ISREADY_PATH, ["-h", APPROVED_HOST, "-p", String(APPROVED_PORT)], {
     encoding: "utf8",
@@ -386,6 +445,8 @@ const IDS = {
 };
 
 test.before(() => {
+  if (!hasLocalNativePg) return;
+
   assertSafeLocalEnv();
 
   // Verify required migrations & harness files exist on disk
@@ -509,6 +570,7 @@ test.after(() => {
 // =============================================================================
 
 test("Phase E guardrails: rejects remote hosts, hosted Supabase domains, unapproved ports/DBs, and connection strings", () => {
+  assertConfiguredEnvSafety();
   const wrongLocalPort = APPROVED_PORT === 5432 ? 5433 : 5432;
   assert.throws(() =>
     assertApprovedLocalPgTarget({ host: "db.abc.supabase.co", port: APPROVED_PORT, database: DB_RUN1, testModeConfirmed: true }),
@@ -560,7 +622,7 @@ test("Phase E guardrails: rejects remote hosts, hosted Supabase domains, unappro
   );
 });
 
-test("Phase F harness & Phase H parity: non-superuser identity isolation, schema parity (run1 === run2), and zero unsafe defaults/grants", () => {
+test("Phase F harness & Phase H parity: non-superuser identity isolation, schema parity (run1 === run2), and zero unsafe defaults/grants", { skip: hasLocalNativePg ? false : NATIVE_PG_SKIP_REASON }, () => {
   // Verify non-superuser session_user & auth.uid() behavior for anon vs authenticated
   const anonRes = asIdentity(DB_RUN2, {
     role: "anon",
@@ -602,7 +664,7 @@ test("Phase F harness & Phase H parity: non-superuser identity isolation, schema
 // 2. MULTI-TENANT ISOLATION, AUTHENTICATION & MEMBERSHIP (Phase I.A & I.B)
 // =============================================================================
 
-test("Phase I.A & I.B: unauthenticated anon denial, cross-tenant isolation (Owner A vs Owner B), and strict permission revocation", () => {
+test("Phase I.A & I.B: unauthenticated anon denial, cross-tenant isolation (Owner A vs Owner B), and strict permission revocation", { skip: hasLocalNativePg ? false : NATIVE_PG_SKIP_REASON }, () => {
   // Seed products & financial rows for Biz A and Biz B via admin for isolation testing
   const prodAId = crypto.randomUUID();
   const prodBId = crypto.randomUUID();
@@ -851,7 +913,7 @@ test("Phase I.A & I.B: unauthenticated anon denial, cross-tenant isolation (Owne
 // 3. BUSINESS STATUS & SUBSCRIPTION ENFORCEMENT (Phase I.C)
 // =============================================================================
 
-test("Phase I.C: enforces active/paid/unexpired status across pending, rejected, suspended, unpaid, expired, and restricted states", () => {
+test("Phase I.C: enforces active/paid/unexpired status across pending, rejected, suspended, unpaid, expired, and restricted states", { skip: hasLocalNativePg ? false : NATIVE_PG_SKIP_REASON }, () => {
   const inactiveBusinesses = [
     ["pending", IDS.bizPending],
     ["rejected", IDS.bizRejected],
@@ -1020,7 +1082,7 @@ test("Phase I.C: enforces active/paid/unexpired status across pending, rejected,
 // 4. INVENTORY, SALES & EXPENSES INTEGRITY (Phase I.D, I.E & I.F)
 // =============================================================================
 
-test("Phase I.D, I.E & I.F: inventory rules, price-tamper rejection, unit conversion, expenses immutability, rollback & financial totals", () => {
+test("Phase I.D, I.E & I.F: inventory rules, price-tamper rejection, unit conversion, expenses immutability, rollback & financial totals", { skip: hasLocalNativePg ? false : NATIVE_PG_SKIP_REASON }, () => {
   // Create a Piece product and a Kg product via Owner A (non-superuser)
   const pieceRes = asIdentity(DB_RUN2, {
     role: "authenticated",
@@ -1320,7 +1382,7 @@ test("Phase I.D, I.E & I.F: inventory rules, price-tamper rejection, unit conver
 // 5. TEAM MANAGEMENT SECURITY (Phase I.G)
 // =============================================================================
 
-test("Phase I.G: team-management DB enforcement — zero direct writes, trigger anti-hijacking, non-destructive removal", () => {
+test("Phase I.G: team-management DB enforcement — zero direct writes, trigger anti-hijacking, non-destructive removal", { skip: hasLocalNativePg ? false : NATIVE_PG_SKIP_REASON }, () => {
   // 1. Direct client INSERT/UPDATE/DELETE on business_members and profiles MUST fail even for Owner A
   for (const sql of [
     `INSERT INTO public.business_members (business_id, user_id, role) VALUES (${sqlLit(IDS.bizA)}, ${sqlLit(IDS.customer)}, 'staff');`,
@@ -1390,7 +1452,7 @@ test("Phase I.G: team-management DB enforcement — zero direct writes, trigger 
 // 6. MARKETPLACE & STORAGE SECURITY (Phase I.H)
 // =============================================================================
 
-test("Phase I.H: Marketplace ownership, seller-name sync, visibility, messaging isolation, and Storage RLS boundaries", () => {
+test("Phase I.H: Marketplace ownership, seller-name sync, visibility, messaging isolation, and Storage RLS boundaries", { skip: hasLocalNativePg ? false : NATIVE_PG_SKIP_REASON }, () => {
   // 1. Owner A creates published & draft listings (spoofed seller_business_name gets overwritten by trigger!)
   const pubListingRes = asIdentity(DB_RUN2, {
     role: "authenticated",
@@ -1691,7 +1753,7 @@ test("Phase I.H: Marketplace ownership, seller-name sync, visibility, messaging 
 // 7. REAL POSTGRESQL CONCURRENCY & LOCKING (Phase I.I)
 // =============================================================================
 
-test("Phase I.I: real concurrent PostgreSQL sessions prevent overselling, deadlocks, and duplicate idempotency deductions", async () => {
+test("Phase I.I: real concurrent PostgreSQL sessions prevent overselling, deadlocks, and duplicate idempotency deductions", { skip: hasLocalNativePg ? false : NATIVE_PG_SKIP_REASON }, async () => {
   const raceProd1 = crypto.randomUUID();
   const raceProd2 = crypto.randomUUID();
   const raceStockProd = crypto.randomUUID();
@@ -1797,7 +1859,7 @@ test("Phase I.I: real concurrent PostgreSQL sessions prevent overselling, deadlo
 // 8. DUAL-TIMEZONE VERIFICATION: Africa/Kigali vs UTC (Phase J)
 // =============================================================================
 
-test("Phase J: Africa/Kigali vs UTC sessions store identical real-world timestamptz instants with zero 2-hour shift", () => {
+test("Phase J: Africa/Kigali vs UTC sessions store identical real-world timestamptz instants with zero 2-hour shift", { skip: hasLocalNativePg ? false : NATIVE_PG_SKIP_REASON }, () => {
   const tzResults = {};
 
   for (const tz of ["UTC", "Africa/Kigali"]) {

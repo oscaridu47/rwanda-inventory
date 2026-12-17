@@ -55,12 +55,15 @@ export function isApprovedSecDefTestDb(dbName) {
   return typeof dbName === "string" && APPROVED_DB_SET.has(dbName);
 }
 
+const hasSqlFixtures = [SETUP_SQL, CHECK_SQL, CLEANUP_SQL].every((p) => fs.existsSync(p));
+
 const hasConfiguredTarget =
   Boolean(TARGET_DB) &&
   isApprovedSecDefTestDb(TARGET_DB) &&
   CONFIGURED_HOST === APPROVED_HOST &&
   CONFIGURED_PORT === APPROVED_PORT &&
   CONFIGURED_USER === "postgres" &&
+  hasSqlFixtures &&
   fs.existsSync(PSQL_PATH) &&
   Boolean(PGPASSFILE_PATH) &&
   fs.existsSync(PGPASSFILE_PATH);
@@ -69,7 +72,9 @@ const SKIP_REASON = !TARGET_DB
   ? "NOT RUN — Set PG_TEST_DB_TARGET to rwandainventory_part25_pg17_p27r_sec_clean or rwandainventory_part25_pg17_p27r_sec_hosted."
   : !isApprovedSecDefTestDb(TARGET_DB)
     ? `NOT RUN — REFUSED unapproved PG_TEST_DB_TARGET '${TARGET_DB}' (exact whitelist: ${APPROVED_SECDEF_DATABASES.join(", ")}).`
-    : "NOT RUN — Local PG 17 environment or PGPASSFILE not configured.";
+    : !hasSqlFixtures
+      ? "NOT RUN — Local Part 2.7 SQL fixture files under reports/part2_7/sql/ are not present in this checkout."
+      : "NOT RUN — Local PG 17 environment or PGPASSFILE not configured.";
 
 const TEMP_AUTH_ROLE = `p27_secdef_tmp_auth_${crypto.randomBytes(6).toString("hex")}`;
 let tempAuthPassword = null;
@@ -197,16 +202,19 @@ test("guardrail: exact two-DB whitelist rejects sec_ref, preserved DBs, and all 
     assert.equal(isApprovedSecDefTestDb(forbidden), false, `Whitelist must reject '${forbidden}'`);
   }
 
-  // Verify all three SQL scripts contain the exact two-DB whitelist (no wildcard LIKE)
-  for (const sqlPath of [SETUP_SQL, CHECK_SQL, CLEANUP_SQL]) {
-    const content = fs.readFileSync(sqlPath, "utf8");
-    assert.match(content, /'rwandainventory_part25_pg17_p27r_sec_clean'/);
-    assert.match(content, /'rwandainventory_part25_pg17_p27r_sec_hosted'/);
-    assert.equal(
-      content.includes("rwandainventory_part25_pg17_p27r_sec_%"),
-      false,
-      `${path.basename(sqlPath)} must use exact IN whitelist, not wildcard LIKE`,
-    );
+  // Verify all three SQL scripts contain the exact two-DB whitelist when present locally
+  // (reports/ is excluded from clean Git checkouts / CI runners)
+  if (hasSqlFixtures) {
+    for (const sqlPath of [SETUP_SQL, CHECK_SQL, CLEANUP_SQL]) {
+      const content = fs.readFileSync(sqlPath, "utf8");
+      assert.match(content, /'rwandainventory_part25_pg17_p27r_sec_clean'/);
+      assert.match(content, /'rwandainventory_part25_pg17_p27r_sec_hosted'/);
+      assert.equal(
+        content.includes("rwandainventory_part25_pg17_p27r_sec_%"),
+        false,
+        `${path.basename(sqlPath)} must use exact IN whitelist, not wildcard LIKE`,
+      );
+    }
   }
 
   // If PG_TEST_DB_TARGET was explicitly provided, it MUST be in the exact two-DB whitelist

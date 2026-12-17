@@ -10,11 +10,8 @@ import {
   logout,
   resolveCurrentAuthState,
 } from "../lib/auth";
-import {
-  hasPermission,
-  roleHasAnyPermission,
-  type Permission,
-} from "../lib/permissions";
+import { type Permission } from "../lib/permissions";
+import { evaluatePermissionGuardDecision } from "../lib/security/access-control";
 
 type PermissionGuardProps = {
   permission: Permission | Permission[];
@@ -57,107 +54,38 @@ export default function PermissionGuard({
           return;
         }
 
-        if (
-          authState.status === "unauthenticated"
-        ) {
-          router.replace("/auth");
-          return;
-        }
-
-        if (
-          authState.status === "platform_admin"
-        ) {
-          router.replace("/admin/dashboard");
-          return;
-        }
-
-        if (
-          authState.status ===
-          "inactive_membership"
-        ) {
-          await logout();
-          if (!cancelled) {
-            router.replace("/auth");
-          }
-          return;
-        }
-
-        if (
-          authState.status === "needs_onboarding"
-        ) {
-          router.replace("/register");
-          return;
-        }
-
-        if (
-          authState.status === "pending_approval" ||
-          authState.business?.status === "pending"
-        ) {
-          setLockScreen("pending_approval");
-          setAllowed(false);
-          return;
-        }
-
-        if (
-          authState.status === "rejected" ||
-          authState.business?.status === "rejected"
-        ) {
-          setLockScreen("rejected");
-          setAllowed(false);
-          return;
-        }
-
-        if (
-          authState.status === "suspended" ||
-          authState.business?.status === "suspended"
-        ) {
-          setLockScreen("suspended");
-          setAllowed(false);
-          return;
-        }
-
-        if (
-          authState.status === "subscription_expired" &&
-          !allowWhenSubscriptionExpired
-        ) {
-          setLockScreen("subscription_expired");
-          setAllowed(false);
-          return;
-        }
-
-        const verifiedUser = authState.user;
-
-        if (!verifiedUser) {
-          setErrorMessage(
-            authState.message ??
-              "Unable to verify your account permissions right now. Please check your connection and try again.",
-          );
-          return;
-        }
-
-        if (!verifiedUser.active) {
-          await logout();
-          if (!cancelled) {
-            router.replace("/auth");
-          }
-          return;
-        }
-
-        const permitted = Array.isArray(
+        const decision = evaluatePermissionGuardDecision(
+          authState,
           permission,
-        )
-          ? roleHasAnyPermission(
-              verifiedUser.role,
-              permission,
-              verifiedUser.permissions,
-            )
-          : hasPermission(
-              verifiedUser.role,
-              permission,
-              verifiedUser.permissions,
-            );
+          allowWhenSubscriptionExpired,
+        );
 
-        setAllowed(permitted);
+        if (decision.action === "redirect") {
+          router.replace(decision.to);
+          return;
+        }
+
+        if (decision.action === "logout_and_redirect") {
+          await logout();
+          if (!cancelled) {
+            router.replace(decision.to);
+          }
+          return;
+        }
+
+        if (decision.action === "lock") {
+          setLockScreen(decision.lockScreen);
+          setAllowed(false);
+          return;
+        }
+
+        if (decision.action === "error") {
+          setAllowed(false);
+          setErrorMessage(decision.message);
+          return;
+        }
+
+        setAllowed(decision.action === "allow");
       } catch {
         if (cancelled) {
           return;
@@ -191,70 +119,28 @@ export default function PermissionGuard({
 
   if (errorMessage) {
     return (
-      <div
-        style={{
-          maxWidth: "600px",
-          margin: "60px auto",
-          padding: "30px 20px",
-          textAlign: "center",
-          fontFamily:
-            "Arial, sans-serif",
-        }}
-      >
-        <h1
-          style={{
-            marginBottom: "10px",
-          }}
-        >
+      <div className="mx-auto my-14 max-w-[600px] px-5 py-8 text-center font-sans">
+        <h1 className="mb-2.5 text-2xl font-bold text-gray-900">
           Connection Error
         </h1>
 
-        <p
-          style={{
-            color: "#666",
-            marginBottom: "20px",
-          }}
-        >
+        <p className="mb-5 text-sm text-gray-600">
           {errorMessage}
         </p>
 
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "center",
-            gap: "12px",
-          }}
-        >
+        <div className="flex justify-center gap-3">
           <button
             type="button"
             onClick={handleRetry}
-            style={{
-              border: "none",
-              borderRadius: "8px",
-              padding: "10px 16px",
-              background: "#111827",
-              color: "white",
-              cursor: "pointer",
-              fontWeight: 600,
-            }}
+            className="cursor-pointer rounded-lg border-0 bg-gray-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-gray-800"
           >
             Retry
           </button>
 
           <button
             type="button"
-            onClick={() =>
-              router.push("/")
-            }
-            style={{
-              border: "1px solid #d1d5db",
-              borderRadius: "8px",
-              padding: "10px 16px",
-              background: "white",
-              color: "#111827",
-              cursor: "pointer",
-              fontWeight: 600,
-            }}
+            onClick={() => router.push("/")}
+            className="cursor-pointer rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-semibold text-gray-900 transition hover:bg-gray-50"
           >
             Back to Dashboard
           </button>
@@ -268,78 +154,24 @@ export default function PermissionGuard({
    */
   if (lockScreen === "pending_approval") {
     return (
-      <div
-        style={{
-          maxWidth: "600px",
-          margin: "60px auto",
-          padding: "32px 24px",
-          textAlign: "center",
-          fontFamily: "Arial, sans-serif",
-          backgroundColor: "#fff",
-          borderRadius: "16px",
-          border: "1px solid #fef3c7",
-          boxShadow: "0 4px 6px -1px rgba(0, 0, 0, 0.05)",
-        }}
-      >
-        <div
-          style={{
-            width: "56px",
-            height: "56px",
-            margin: "0 auto 16px",
-            borderRadius: "50%",
-            backgroundColor: "#fffbeb",
-            color: "#d97706",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            fontSize: "24px",
-          }}
-        >
+      <div className="mx-auto my-14 max-w-[600px] rounded-2xl border border-amber-100 bg-white px-6 py-8 text-center font-sans shadow-sm">
+        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-amber-50 text-2xl text-amber-600">
           ⏳
         </div>
 
-        <h1
-          style={{
-            fontSize: "22px",
-            fontWeight: 700,
-            color: "#111827",
-            marginBottom: "8px",
-          }}
-        >
+        <h1 className="mb-2 text-[22px] font-bold text-gray-900">
           Awaiting Administrator Approval
         </h1>
 
-        <p
-          style={{
-            color: "#4b5563",
-            fontSize: "14px",
-            lineHeight: "1.6",
-            marginBottom: "24px",
-          }}
-        >
+        <p className="mb-6 text-sm leading-relaxed text-gray-600">
           This operational feature is locked. Your business application has been submitted and is awaiting approval by a platform administrator. Once approved, all operational features will automatically become available.
         </p>
 
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "center",
-            gap: "12px",
-          }}
-        >
+        <div className="flex justify-center gap-3">
           <button
             type="button"
             onClick={() => router.push("/")}
-            style={{
-              border: "none",
-              borderRadius: "8px",
-              padding: "10px 18px",
-              background: "#111827",
-              color: "white",
-              cursor: "pointer",
-              fontWeight: 600,
-              fontSize: "14px",
-            }}
+            className="cursor-pointer rounded-lg border-0 bg-gray-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-gray-800"
           >
             Back to Dashboard
           </button>
@@ -347,16 +179,7 @@ export default function PermissionGuard({
           <button
             type="button"
             onClick={() => void handleLogout()}
-            style={{
-              border: "1px solid #d1d5db",
-              borderRadius: "8px",
-              padding: "10px 18px",
-              background: "white",
-              color: "#374151",
-              cursor: "pointer",
-              fontWeight: 600,
-              fontSize: "14px",
-            }}
+            className="cursor-pointer rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-semibold text-gray-700 transition hover:bg-gray-50"
           >
             Sign Out
           </button>
@@ -367,78 +190,24 @@ export default function PermissionGuard({
 
   if (lockScreen === "rejected") {
     return (
-      <div
-        style={{
-          maxWidth: "600px",
-          margin: "60px auto",
-          padding: "32px 24px",
-          textAlign: "center",
-          fontFamily: "Arial, sans-serif",
-          backgroundColor: "#fff",
-          borderRadius: "16px",
-          border: "1px solid #fee2e2",
-          boxShadow: "0 4px 6px -1px rgba(0, 0, 0, 0.05)",
-        }}
-      >
-        <div
-          style={{
-            width: "56px",
-            height: "56px",
-            margin: "0 auto 16px",
-            borderRadius: "50%",
-            backgroundColor: "#fef2f2",
-            color: "#dc2626",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            fontSize: "24px",
-          }}
-        >
+      <div className="mx-auto my-14 max-w-[600px] rounded-2xl border border-red-100 bg-white px-6 py-8 text-center font-sans shadow-sm">
+        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-red-50 text-2xl text-red-600">
           ✕
         </div>
 
-        <h1
-          style={{
-            fontSize: "22px",
-            fontWeight: 700,
-            color: "#111827",
-            marginBottom: "8px",
-          }}
-        >
+        <h1 className="mb-2 text-[22px] font-bold text-gray-900">
           Registration Application Rejected
         </h1>
 
-        <p
-          style={{
-            color: "#4b5563",
-            fontSize: "14px",
-            lineHeight: "1.6",
-            marginBottom: "24px",
-          }}
-        >
+        <p className="mb-6 text-sm leading-relaxed text-gray-600">
           Your business registration was not approved by the platform administrator. Operational access is blocked. If you believe this was an error, please reach out to platform support.
         </p>
 
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "center",
-            gap: "12px",
-          }}
-        >
+        <div className="flex justify-center gap-3">
           <button
             type="button"
             onClick={() => router.push("/")}
-            style={{
-              border: "none",
-              borderRadius: "8px",
-              padding: "10px 18px",
-              background: "#111827",
-              color: "white",
-              cursor: "pointer",
-              fontWeight: 600,
-              fontSize: "14px",
-            }}
+            className="cursor-pointer rounded-lg border-0 bg-gray-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-gray-800"
           >
             Back to Dashboard
           </button>
@@ -446,16 +215,7 @@ export default function PermissionGuard({
           <button
             type="button"
             onClick={() => void handleLogout()}
-            style={{
-              border: "1px solid #d1d5db",
-              borderRadius: "8px",
-              padding: "10px 18px",
-              background: "white",
-              color: "#374151",
-              cursor: "pointer",
-              fontWeight: 600,
-              fontSize: "14px",
-            }}
+            className="cursor-pointer rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-semibold text-gray-700 transition hover:bg-gray-50"
           >
             Sign Out
           </button>
@@ -466,78 +226,24 @@ export default function PermissionGuard({
 
   if (lockScreen === "suspended") {
     return (
-      <div
-        style={{
-          maxWidth: "600px",
-          margin: "60px auto",
-          padding: "32px 24px",
-          textAlign: "center",
-          fontFamily: "Arial, sans-serif",
-          backgroundColor: "#fff",
-          borderRadius: "16px",
-          border: "1px solid #fecdd3",
-          boxShadow: "0 4px 6px -1px rgba(0, 0, 0, 0.05)",
-        }}
-      >
-        <div
-          style={{
-            width: "56px",
-            height: "56px",
-            margin: "0 auto 16px",
-            borderRadius: "50%",
-            backgroundColor: "#fff1f2",
-            color: "#e11d48",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            fontSize: "24px",
-          }}
-        >
+      <div className="mx-auto my-14 max-w-[600px] rounded-2xl border border-rose-200 bg-white px-6 py-8 text-center font-sans shadow-sm">
+        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-rose-50 text-2xl text-rose-600">
           ⛔
         </div>
 
-        <h1
-          style={{
-            fontSize: "22px",
-            fontWeight: 700,
-            color: "#111827",
-            marginBottom: "8px",
-          }}
-        >
+        <h1 className="mb-2 text-[22px] font-bold text-gray-900">
           Account Suspended
         </h1>
 
-        <p
-          style={{
-            color: "#4b5563",
-            fontSize: "14px",
-            lineHeight: "1.6",
-            marginBottom: "24px",
-          }}
-        >
+        <p className="mb-6 text-sm leading-relaxed text-gray-600">
           This business account has been suspended by the platform administrator. All operational features are temporarily disabled. Please contact platform administration to resolve your account status.
         </p>
 
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "center",
-            gap: "12px",
-          }}
-        >
+        <div className="flex justify-center gap-3">
           <button
             type="button"
             onClick={() => router.push("/")}
-            style={{
-              border: "none",
-              borderRadius: "8px",
-              padding: "10px 18px",
-              background: "#111827",
-              color: "white",
-              cursor: "pointer",
-              fontWeight: 600,
-              fontSize: "14px",
-            }}
+            className="cursor-pointer rounded-lg border-0 bg-gray-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-gray-800"
           >
             Back to Dashboard
           </button>
@@ -545,16 +251,7 @@ export default function PermissionGuard({
           <button
             type="button"
             onClick={() => void handleLogout()}
-            style={{
-              border: "1px solid #d1d5db",
-              borderRadius: "8px",
-              padding: "10px 18px",
-              background: "white",
-              color: "#374151",
-              cursor: "pointer",
-              fontWeight: 600,
-              fontSize: "14px",
-            }}
+            className="cursor-pointer rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-semibold text-gray-700 transition hover:bg-gray-50"
           >
             Sign Out
           </button>
@@ -565,63 +262,21 @@ export default function PermissionGuard({
 
   if (lockScreen === "subscription_expired") {
     return (
-      <div
-        style={{
-          maxWidth: "600px",
-          margin: "60px auto",
-          padding: "32px 24px",
-          textAlign: "center",
-          fontFamily: "Arial, sans-serif",
-          backgroundColor: "#fff",
-          borderRadius: "16px",
-          border: "1px solid #fde68a",
-          boxShadow: "0 4px 6px -1px rgba(0, 0, 0, 0.05)",
-        }}
-      >
-        <h1
-          style={{
-            fontSize: "22px",
-            fontWeight: 700,
-            color: "#111827",
-            marginBottom: "8px",
-          }}
-        >
+      <div className="mx-auto my-14 max-w-[600px] rounded-2xl border border-amber-200 bg-white px-6 py-8 text-center font-sans shadow-sm">
+        <h1 className="mb-2 text-[22px] font-bold text-gray-900">
           Subscription Renewal Required
         </h1>
 
-        <p
-          style={{
-            color: "#4b5563",
-            fontSize: "14px",
-            lineHeight: "1.6",
-            marginBottom: "24px",
-          }}
-        >
+        <p className="mb-6 text-sm leading-relaxed text-gray-600">
           Your business subscription is inactive or has expired. Operational
           actions are locked until your subscription is renewed.
         </p>
 
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "center",
-            gap: "12px",
-            flexWrap: "wrap",
-          }}
-        >
+        <div className="flex flex-wrap justify-center gap-3">
           <button
             type="button"
             onClick={() => router.push("/subscription")}
-            style={{
-              border: "none",
-              borderRadius: "8px",
-              padding: "10px 18px",
-              background: "#111827",
-              color: "white",
-              cursor: "pointer",
-              fontWeight: 600,
-              fontSize: "14px",
-            }}
+            className="cursor-pointer rounded-lg border-0 bg-gray-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-gray-800"
           >
             View Subscription
           </button>
@@ -629,16 +284,7 @@ export default function PermissionGuard({
           <button
             type="button"
             onClick={() => void handleLogout()}
-            style={{
-              border: "1px solid #d1d5db",
-              borderRadius: "8px",
-              padding: "10px 18px",
-              background: "white",
-              color: "#374151",
-              cursor: "pointer",
-              fontWeight: 600,
-              fontSize: "14px",
-            }}
+            className="cursor-pointer rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-semibold text-gray-700 transition hover:bg-gray-50"
           >
             Sign Out
           </button>
@@ -652,14 +298,7 @@ export default function PermissionGuard({
    */
   if (allowed === null) {
     return (
-      <div
-        style={{
-          padding: "40px",
-          textAlign: "center",
-          fontFamily:
-            "Arial, sans-serif",
-        }}
-      >
+      <div className="p-10 text-center font-sans text-gray-700">
         Checking access...
       </div>
     );
@@ -670,30 +309,12 @@ export default function PermissionGuard({
    */
   if (!allowed) {
     return (
-      <div
-        style={{
-          maxWidth: "600px",
-          margin: "60px auto",
-          padding: "30px 20px",
-          textAlign: "center",
-          fontFamily:
-            "Arial, sans-serif",
-        }}
-      >
-        <h1
-          style={{
-            marginBottom: "10px",
-          }}
-        >
+      <div className="mx-auto my-14 max-w-[600px] px-5 py-8 text-center font-sans">
+        <h1 className="mb-2.5 text-2xl font-bold text-gray-900">
           Access Denied
         </h1>
 
-        <p
-          style={{
-            color: "#666",
-            marginBottom: "20px",
-          }}
-        >
+        <p className="mb-5 text-sm text-gray-600">
           Your account does not have
           permission to access this
           feature.
@@ -701,18 +322,8 @@ export default function PermissionGuard({
 
         <button
           type="button"
-          onClick={() =>
-            router.push("/")
-          }
-          style={{
-            border: "none",
-            borderRadius: "8px",
-            padding: "10px 16px",
-            background: "#111827",
-            color: "white",
-            cursor: "pointer",
-            fontWeight: 600,
-          }}
+          onClick={() => router.push("/")}
+          className="cursor-pointer rounded-lg border-0 bg-gray-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-gray-800"
         >
           Back to Dashboard
         </button>

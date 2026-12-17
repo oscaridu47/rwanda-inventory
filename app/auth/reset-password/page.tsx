@@ -3,9 +3,11 @@
 import {
   FormEvent,
   useEffect,
+  useRef,
   useState,
 } from "react";
 import { useRouter } from "next/navigation";
+import { logout } from "../../lib/auth";
 import { supabase } from "../../lib/supabase";
 import {
   MIN_PASSWORD_LENGTH,
@@ -30,83 +32,86 @@ export default function ResetPasswordPage() {
   const [hasRecoverySession, setHasRecoverySession] =
     useState(false);
 
+  const redirectTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     let cancelled = false;
+    let recoveryConfirmed = false;
+    let fallbackTimerId: number | null = null;
 
-    async function checkRecoverySession() {
-      try {
-        /*
-         * Supabase may restore the recovery session
-         * while processing the reset link.
-         */
-        const {
-          data: { session },
-          error: sessionError,
-        } = await supabase.auth.getSession();
+    function clearFallbackTimer() {
+      if (fallbackTimerId !== null) {
+        window.clearTimeout(fallbackTimerId);
+        fallbackTimerId = null;
+      }
+    }
 
-        if (cancelled) {
-          return;
-        }
-
-        if (sessionError) {
-          setError(
-            "We could not verify the password reset session. Please request a new reset email."
-          );
-          setCheckingSession(false);
-          return;
-        }
-
-        if (session) {
-          setHasRecoverySession(true);
-          setCheckingSession(false);
-          return;
-        }
-
-        /*
-         * Give the auth client a moment to process the
-         * recovery link and emit PASSWORD_RECOVERY.
-         */
-        const timeout = window.setTimeout(async () => {
-          if (cancelled) {
-            return;
-          }
-
-          const {
-            data: { session: delayedSession },
-          } = await supabase.auth.getSession();
-
-          if (cancelled) {
-            return;
-          }
-
-          if (delayedSession) {
-            setHasRecoverySession(true);
-            setError("");
-          } else {
-            setHasRecoverySession(false);
-            setError(
-              "This password reset link is invalid or has expired. Please request a new reset email."
-            );
-          }
-
-          setCheckingSession(false);
-        }, 1200);
-
-        return () => {
-          window.clearTimeout(timeout);
-        };
-      } catch (err) {
-        if (cancelled) {
-          return;
-        }
-
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Unable to verify the password reset session."
-        );
-
+    function markRecoveryValid() {
+      recoveryConfirmed = true;
+      clearFallbackTimer();
+      if (!cancelled) {
+        setHasRecoverySession(true);
+        setError("");
         setCheckingSession(false);
+      }
+    }
+
+    function markRecoveryInvalid(message: string) {
+      clearFallbackTimer();
+      if (!cancelled) {
+        setHasRecoverySession(false);
+        setError(message);
+        setCheckingSession(false);
+      }
+    }
+
+    const searchParams =
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search)
+        : null;
+
+    // If Supabase redirected directly here with a PKCE code or token_hash, route
+    // through the server callback so the session and HttpOnly recovery cookie are
+    // verified cleanly without losing parameters.
+    const rawCode = searchParams?.get("code")?.trim();
+    const rawTokenHash = searchParams?.get("token_hash")?.trim();
+    if (rawCode || rawTokenHash) {
+      const confirmUrl = new URL("/auth/confirm", window.location.origin);
+      confirmUrl.searchParams.set("type", "recovery");
+      confirmUrl.searchParams.set("next", "/auth/reset-password");
+      if (rawCode) {
+        confirmUrl.searchParams.set("code", rawCode);
+      }
+      if (rawTokenHash) {
+        confirmUrl.searchParams.set("token_hash", rawTokenHash);
+      }
+      window.location.replace(confirmUrl.toString());
+      return;
+    }
+
+    if (searchParams?.get("error") === "invalid_or_expired") {
+      markRecoveryInvalid(
+        "This password reset link is invalid or has expired. If you opened the email on a different browser or device, please request a new reset email.",
+      );
+      return;
+    }
+
+    async function verifyServerRecoveryMarker(): Promise<boolean> {
+      try {
+        const res = await fetch("/api/auth/recovery-session", {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          return false;
+        }
+        const payload = (await res.json().catch(() => null)) as {
+          valid?: unknown;
+        } | null;
+        return payload?.valid === true;
+      } catch {
+        return false;
       }
     }
 
@@ -118,27 +123,74 @@ export default function ResetPasswordPage() {
           return;
         }
 
-        if (
-          event === "PASSWORD_RECOVERY" &&
-          session
-        ) {
-          setHasRecoverySession(true);
-          setCheckingSession(false);
-          setError("");
+        if (event === "PASSWORD_RECOVERY" && session) {
+          markRecoveryValid();
+        }
+      },
+    );
+
+    async function checkRecoverySession() {
+      try {
+        // An ordinary pre-existing signed-in session must NOT bypass recovery
+        // validation. Require either a server-verified recovery cookie set by
+        // /auth/confirm or a live PASSWORD_RECOVERY event from Supabase Auth.
+        const serverMarkerValid = await verifyServerRecoveryMarker();
+        if (cancelled || recoveryConfirmed) {
+          return;
+        }
+
+        if (serverMarkerValid) {
+          const {
+            data: { user },
+            error: userError,
+          } = await supabase.auth.getUser();
+          if (!cancelled && !userError && user) {
+            markRecoveryValid();
+            return;
+          }
+        }
+
+        // Allow time for an in-flight PASSWORD_RECOVERY hash/event on slower mobile networks.
+        fallbackTimerId = window.setTimeout(async () => {
+          if (cancelled || recoveryConfirmed) {
+            return;
+          }
+          const delayedMarkerValid = await verifyServerRecoveryMarker();
+          if (cancelled || recoveryConfirmed) {
+            return;
+          }
+          if (delayedMarkerValid) {
+            markRecoveryValid();
+          } else {
+            markRecoveryInvalid(
+              "A valid password reset link is required to change your password here. Please request a new reset email from the Sign In page.",
+            );
+          }
+        }, 2500);
+      } catch {
+        if (!cancelled && !recoveryConfirmed) {
+          markRecoveryInvalid(
+            "Unable to verify your password reset session. Please request a new reset email.",
+          );
         }
       }
-    );
+    }
 
     void checkRecoverySession();
 
     return () => {
       cancelled = true;
+      clearFallbackTimer();
       subscription.unsubscribe();
+      if (redirectTimerRef.current !== null) {
+        window.clearTimeout(redirectTimerRef.current);
+        redirectTimerRef.current = null;
+      }
     };
   }, []);
 
   async function handleSubmit(
-    event: FormEvent<HTMLFormElement>
+    event: FormEvent<HTMLFormElement>,
   ) {
     event.preventDefault();
 
@@ -147,7 +199,7 @@ export default function ResetPasswordPage() {
 
     if (!hasRecoverySession) {
       setError(
-        "Your password reset session is not valid. Please request a new reset email."
+        "Your password reset session is not valid. Please request a new reset email.",
       );
       return;
     }
@@ -165,7 +217,7 @@ export default function ResetPasswordPage() {
 
     if (!confirmPassword) {
       setError(
-        "Please confirm your new password."
+        "Please confirm your new password.",
       );
       return;
     }
@@ -186,30 +238,37 @@ export default function ResetPasswordPage() {
       if (updateError) {
         throw new Error(
           updateError.message ||
-            "Unable to update your password."
+            "Unable to update your password.",
         );
       }
 
+      // Immediately invalidate the recovery cookie and terminate the recovery session
+      // cleanly (wiping any localStorage auth caches) so navigating away cannot leave
+      // an active recovery session signed in.
+      await fetch("/api/auth/recovery-session", {
+        method: "DELETE",
+        credentials: "same-origin",
+        cache: "no-store",
+      }).catch(() => undefined);
+
+      await logout();
+
+      setHasRecoverySession(false);
       setSuccess(
-        "Your password has been changed successfully."
+        "Your password has been changed successfully. Please sign in with your new password.",
       );
 
       setPassword("");
       setConfirmPassword("");
 
-      /*
-       * Give the user time to see the success message,
-       * then return to the normal login page.
-       */
-      window.setTimeout(async () => {
-        await supabase.auth.signOut();
+      redirectTimerRef.current = window.setTimeout(() => {
         router.replace("/auth");
       }, 1800);
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : "Unable to update your password."
+          : "Unable to update your password.",
       );
     } finally {
       setSaving(false);
@@ -234,7 +293,7 @@ export default function ResetPasswordPage() {
     );
   }
 
-  if (!hasRecoverySession) {
+  if (!hasRecoverySession && !success) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
         <div className="w-full max-w-md rounded-2xl bg-white p-8 shadow-sm">
@@ -249,7 +308,10 @@ export default function ResetPasswordPage() {
           </div>
 
           {error && (
-            <div className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm leading-6 text-red-700">
+            <div
+              role="alert"
+              className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm leading-6 text-red-700"
+            >
               {error}
             </div>
           )}
@@ -281,13 +343,19 @@ export default function ResetPasswordPage() {
           </div>
 
           {error && (
-            <div className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm leading-6 text-red-700">
+            <div
+              role="alert"
+              className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm leading-6 text-red-700"
+            >
               {error}
             </div>
           )}
 
           {success && (
-            <div className="mb-5 rounded-xl border border-green-200 bg-green-50 p-4 text-sm leading-6 text-green-700">
+            <div
+              role="status"
+              className="mb-5 rounded-xl border border-green-200 bg-green-50 p-4 text-sm leading-6 text-green-700"
+            >
               {success}
             </div>
           )}
@@ -314,7 +382,7 @@ export default function ResetPasswordPage() {
                   }
                   autoComplete="new-password"
                   disabled={saving}
-                  placeholder="Enter your new password"
+                  placeholder="Minimum 10 characters (upper, lower, number)"
                   minLength={MIN_PASSWORD_LENGTH}
                   required
                   className="w-full rounded-xl border border-slate-300 px-4 py-3 text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-slate-500 focus:ring-2 focus:ring-slate-200 disabled:bg-slate-100"
@@ -335,7 +403,7 @@ export default function ResetPasswordPage() {
                   value={confirmPassword}
                   onChange={(event) =>
                     setConfirmPassword(
-                      event.target.value
+                      event.target.value,
                     )
                   }
                   autoComplete="new-password"

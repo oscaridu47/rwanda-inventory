@@ -8,9 +8,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import {
-  getCachedBusinessById,
   getCurrentBusiness,
-  getCurrentUser,
   logout,
   resolveCurrentAuthState,
   type CachedBusiness,
@@ -108,33 +106,9 @@ export default function DashboardPage() {
         }
 
         if (authState.status === "error") {
-          const fallbackUser =
-            authState.user ?? getCurrentUser();
-
-          if (fallbackUser) {
-            setUser(fallbackUser);
-            const cachedBiz =
-              authState.business ??
-              getCachedBusinessById(
-                fallbackUser.businessId,
-              );
-            setBusiness(cachedBiz);
-            const status = cachedBiz?.status?.toLowerCase();
-            if (status === "pending") {
-              setApprovalState("pending");
-            } else if (status === "rejected") {
-              setApprovalState("rejected");
-            } else if (status === "suspended") {
-              setApprovalState("suspended");
-            } else {
-              setApprovalState("active");
-            }
-            return;
-          }
-
           setLoadError(
             authState.message ??
-              "Unable to load your account details right now. Please check your internet connection and try again.",
+              "Unable to verify your account details right now. Please check your internet connection and try again.",
           );
           return;
         }
@@ -163,29 +137,9 @@ export default function DashboardPage() {
           return;
         }
 
-        const fallbackUser = getCurrentUser();
-        if (fallbackUser) {
-          const cachedBiz =
-            getCachedBusinessById(
-              fallbackUser.businessId,
-            );
-          setUser(fallbackUser);
-          setBusiness(cachedBiz);
-          const status = cachedBiz?.status?.toLowerCase();
-          if (status === "pending") {
-            setApprovalState("pending");
-          } else if (status === "rejected") {
-            setApprovalState("rejected");
-          } else if (status === "suspended") {
-            setApprovalState("suspended");
-          } else {
-            setApprovalState("active");
-          }
-        } else {
-          setLoadError(
-            "Unable to load your dashboard right now. Please try again.",
-          );
-        }
+        setLoadError(
+          "Unable to verify your dashboard right now. Please check your connection and try again.",
+        );
       } finally {
         if (!cancelled) {
           setLoading(false);

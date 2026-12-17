@@ -11,10 +11,11 @@ import { supabase } from "../lib/supabase";
 import {
   getAllPermissions,
   getPermissionName,
+  getPermissions,
   type AppRole,
   type Permission,
 } from "../lib/permissions";
-import { validateNewPassword } from "../lib/security/validation";
+import { isValidUsername, validateNewPassword } from "../lib/security/validation";
 
 type EmployeeRole = "manager" | "staff" | "worker";
 
@@ -48,7 +49,7 @@ const EMPTY_FORM: EmployeeForm = {
   email: "",
   password: "",
   role: "staff",
-  permissions: [],
+  permissions: getPermissions("staff"),
 };
 
 function apiEmployeeToUser(employee: ApiEmployee): User {
@@ -121,6 +122,14 @@ async function fetchTeamEmployees(businessId: string | null): Promise<User[]> {
 }
 
 export default function AccountsPage() {
+  return (
+    <PermissionGuard permission="accounts.manage">
+      <AccountsContent />
+    </PermissionGuard>
+  );
+}
+
+function AccountsContent() {
   const [employees, setEmployees] = useState<User[]>([]);
   const [form, setForm] = useState<EmployeeForm>(EMPTY_FORM);
 
@@ -134,6 +143,9 @@ export default function AccountsPage() {
   const [openPermissionsId, setOpenPermissionsId] = useState<string | null>(
     null
   );
+  const [permissionsSnapshot, setPermissionsSnapshot] = useState<
+    Record<string, Permission[]>
+  >({});
 
   const currentUser = getCurrentUser();
   const businessId = getCurrentBusinessId();
@@ -198,10 +210,20 @@ export default function AccountsPage() {
     field: K,
     value: EmployeeForm[K]
   ) {
-    setForm((previous) => ({
-      ...previous,
-      [field]: value,
-    }));
+    setForm((previous) => {
+      if (field === "role") {
+        const nextRole = value as EmployeeRole;
+        return {
+          ...previous,
+          role: nextRole,
+          permissions: getPermissions(nextRole),
+        };
+      }
+      return {
+        ...previous,
+        [field]: value,
+      };
+    });
   }
 
   function toggleFormPermission(permission: Permission) {
@@ -247,8 +269,10 @@ export default function AccountsPage() {
       return;
     }
 
-    if (!cleanUsername) {
-      setError("Username is required.");
+    if (!cleanUsername || !isValidUsername(cleanUsername)) {
+      setError(
+        "Username must be 3-32 characters using lowercase letters, numbers, dots, underscores, or hyphens."
+      );
       return;
     }
 
@@ -414,6 +438,11 @@ export default function AccountsPage() {
       }
 
       setSuccess(`Permissions updated for ${employee.name}.`);
+      setPermissionsSnapshot((prev) => {
+        const next = { ...prev };
+        delete next[employee.id];
+        return next;
+      });
       setOpenPermissionsId(null);
     } catch (err) {
       setError(
@@ -482,11 +511,32 @@ export default function AccountsPage() {
     }
   }
 
-  function startEditing(employee: User) {
+  function openPermissionsDrawer(employee: User) {
     setEditingId(employee.id);
-    setEmployees((previous) => [...previous]);
+    setPermissionsSnapshot((prev) => ({
+      ...prev,
+      [employee.id]: [...(employee.permissions ?? [])],
+    }));
+    setOpenPermissionsId(employee.id);
     setSuccess("");
     setError("");
+  }
+
+  function cancelPermissionsDrawer(employeeId: string) {
+    const saved = permissionsSnapshot[employeeId];
+    if (saved) {
+      setEmployees((previous) =>
+        previous.map((item) =>
+          item.id === employeeId ? { ...item, permissions: [...saved] } : item
+        )
+      );
+      setPermissionsSnapshot((prev) => {
+        const next = { ...prev };
+        delete next[employeeId];
+        return next;
+      });
+    }
+    setOpenPermissionsId(null);
   }
 
   function updateEmployeePermission(
@@ -543,7 +593,6 @@ export default function AccountsPage() {
   );
 
   return (
-    <PermissionGuard permission="accounts.manage">
       <main className="min-h-screen bg-slate-50 p-4 md:p-8">
         <div className="mx-auto max-w-7xl space-y-6">
           <div className="rounded-2xl bg-white p-6 shadow-sm">
@@ -559,8 +608,8 @@ export default function AccountsPage() {
               </div>
 
               <div className="rounded-xl bg-slate-100 px-4 py-2 text-sm text-slate-600">
-                {employees.length} employee
-                {employees.length === 1 ? "" : "s"}
+                {visibleEmployees.length} employee
+                {visibleEmployees.length === 1 ? "" : "s"}
               </div>
             </div>
           </div>
@@ -670,7 +719,7 @@ export default function AccountsPage() {
                   onChange={(event) =>
                     updateForm("password", event.target.value)
                   }
-                  placeholder="Minimum 6 characters"
+                  placeholder="Minimum 10 characters (upper, lower, number)"
                   autoComplete="new-password"
                   className="w-full rounded-xl border border-slate-300 px-4 py-3 outline-none transition focus:border-slate-500 focus:ring-2 focus:ring-slate-200"
                 />
@@ -921,12 +970,11 @@ export default function AccountsPage() {
                           <button
                             type="button"
                             onClick={() => {
-                              startEditing(employee);
-                              setOpenPermissionsId(
-                                permissionsOpen
-                                  ? null
-                                  : employee.id
-                              );
+                              if (permissionsOpen) {
+                                cancelPermissionsDrawer(employee.id);
+                              } else {
+                                openPermissionsDrawer(employee);
+                              }
                             }}
                             className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
                           >
@@ -1034,7 +1082,7 @@ export default function AccountsPage() {
                             <button
                               type="button"
                               onClick={() =>
-                                setOpenPermissionsId(null)
+                                cancelPermissionsDrawer(employee.id)
                               }
                               className="rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
                             >
@@ -1051,6 +1099,5 @@ export default function AccountsPage() {
           </section>
         </div>
       </main>
-    </PermissionGuard>
   );
 }

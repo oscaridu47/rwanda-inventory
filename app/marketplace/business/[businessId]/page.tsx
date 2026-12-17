@@ -12,6 +12,7 @@ import {
   type MarketplaceListing,
   type MarketplaceMedia,
 } from "@/app/lib/marketplace";
+import { isValidUuid } from "@/app/lib/security/validation";
 
 type CoverMedia = MarketplaceMedia & { url: string };
 
@@ -26,6 +27,10 @@ export default function MarketplaceBusinessPage() {
     let cancelled = false;
     void (async () => {
       try {
+        if (!isValidUuid(params.businessId)) {
+          if (!cancelled) setListings([]);
+          return;
+        }
         const items = (await getMarketplaceListings({ businessId: params.businessId }))
           .filter((listing) => listing.is_published);
         const media = await getListingMedia(items.map((item) => item.id));

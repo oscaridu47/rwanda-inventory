@@ -1,9 +1,14 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import { buildSecurityHeaders } from "./app/lib/security/headers";
+import {
+  buildSecurityHeaders,
+  generateCspNonce,
+  type SecurityHeaderEntry,
+} from "./app/lib/security/headers";
 
 const PUBLIC_EXACT_PATHS = new Set([
   "/auth",
+  "/auth/confirm",
   "/auth/reset-password",
   "/admin",
   "/marketplace",
@@ -43,19 +48,23 @@ export function isProtectedPagePath(pathname: string): boolean {
     return false;
   }
 
-  return PROTECTED_PREFIX_PATHS.some(
-    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
-  );
+  if (
+    PROTECTED_PREFIX_PATHS.some(
+      (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+    )
+  ) {
+    return true;
+  }
+
+  // Fail closed: any newly added page route not explicitly listed as public
+  // requires server-verified authentication by default.
+  return true;
 }
 
-function applySecurityHeaders(response: NextResponse): NextResponse {
-  const headers = buildSecurityHeaders({
-    supabaseUrl:
-      process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL,
-    isDevelopment: process.env.NODE_ENV !== "production",
-    reportOnly: process.env.CSP_REPORT_ONLY === "true",
-  });
-
+function applySecurityHeaders(
+  response: NextResponse,
+  headers: SecurityHeaderEntry[],
+): NextResponse {
   for (const { key, value } of headers) {
     response.headers.set(key, value);
   }
@@ -65,21 +74,48 @@ function applySecurityHeaders(response: NextResponse): NextResponse {
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
+  const supabaseUrl =
+    process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const isDevelopment = process.env.NODE_ENV !== "production";
+  const reportOnly = process.env.CSP_REPORT_ONLY === "true";
 
   // Never HTML-redirect API routes; they perform JSON auth & return 401/403 directly.
   if (pathname.startsWith("/api/")) {
-    return applySecurityHeaders(NextResponse.next());
+    const apiHeaders = buildSecurityHeaders({
+      supabaseUrl,
+      isDevelopment,
+      reportOnly,
+      isApi: true,
+    });
+    const apiResponse = applySecurityHeaders(NextResponse.next(), apiHeaders);
+    apiResponse.headers.set("Cache-Control", "private, no-store, max-age=0");
+    apiResponse.headers.set("Pragma", "no-cache");
+    return apiResponse;
   }
 
-  const supabaseUrl =
-    process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
+  // Generate a fresh per-request cryptographic nonce for strict CSP (F-SEC-04).
+  // Both x-nonce and Content-Security-Policy must be forwarded on request headers
+  // so Next.js 16 SSR extracts the nonce and attaches it to framework/hydration scripts.
+  const nonce = generateCspNonce();
+  const pageSecurityHeaders = buildSecurityHeaders({
+    supabaseUrl,
+    isDevelopment,
+    reportOnly,
+    nonce,
+  });
+  const cspHeaderEntry = pageSecurityHeaders[0];
+
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set("x-nonce", nonce);
+  requestHeaders.set(cspHeaderEntry.key, cspHeaderEntry.value);
+
   const publishableKey =
     process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
   let response = NextResponse.next({
     request: {
-      headers: request.headers,
+      headers: requestHeaders,
     },
   });
 
@@ -96,9 +132,15 @@ export async function proxy(request: NextRequest) {
             for (const { name, value } of cookiesToSet) {
               request.cookies.set(name, value);
             }
+            const refreshedCookieHeader = request.cookies.toString();
+            if (refreshedCookieHeader) {
+              requestHeaders.set("cookie", refreshedCookieHeader);
+            } else {
+              requestHeaders.delete("cookie");
+            }
             response = NextResponse.next({
               request: {
-                headers: request.headers,
+                headers: requestHeaders,
               },
             });
             for (const { name, value, options } of cookiesToSet) {
@@ -129,7 +171,8 @@ export async function proxy(request: NextRequest) {
       : "/auth";
     const redirectUrl = new URL(loginPath, request.url);
     if (pathname !== "/" && loginPath === "/auth") {
-      redirectUrl.searchParams.set("next", pathname);
+      const targetWithSearch = `${pathname}${request.nextUrl.search}`;
+      redirectUrl.searchParams.set("next", targetWithSearch);
     }
 
     const redirectResponse = NextResponse.redirect(redirectUrl);
@@ -137,10 +180,10 @@ export async function proxy(request: NextRequest) {
       redirectResponse.cookies.set(cookie);
     }
 
-    return applySecurityHeaders(redirectResponse);
+    return applySecurityHeaders(redirectResponse, pageSecurityHeaders);
   }
 
-  return applySecurityHeaders(response);
+  return applySecurityHeaders(response, pageSecurityHeaders);
 }
 
 export const config = {

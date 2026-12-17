@@ -13,7 +13,9 @@ import {
 } from "../lib/auth";
 
 import { supabase } from "../lib/supabase";
+import { sanitizeRelativeRedirectPath } from "../lib/security/access-control";
 import {
+  isValidUsername,
   MIN_PASSWORD_LENGTH,
   validateNewPassword,
 } from "../lib/security/validation";
@@ -30,17 +32,12 @@ function getSafeNextPath(): string | null {
     return null;
   }
 
-  const trimmed = raw.trim();
-  if (
-    !trimmed.startsWith("/") ||
-    trimmed.startsWith("//") ||
-    trimmed.includes("\\") ||
-    trimmed.startsWith("/auth")
-  ) {
-    return null;
-  }
+  const sanitized = sanitizeRelativeRedirectPath(raw, {
+    fallback: "",
+    disallowAuthPaths: true,
+  });
 
-  return trimmed;
+  return sanitized || null;
 }
 
 export default function AuthPage() {
@@ -106,6 +103,16 @@ export default function AuthPage() {
 
     async function checkSession() {
       try {
+        const searchParams =
+          typeof window !== "undefined"
+            ? new URLSearchParams(window.location.search)
+            : null;
+        if (searchParams?.get("error") === "confirmation_failed") {
+          setError(
+            "The confirmation link is invalid or has expired. Sign in or request a new confirmation email.",
+          );
+        }
+
         const {
           data: { session },
         } = await supabase.auth.getSession();
@@ -147,9 +154,7 @@ export default function AuthPage() {
           authState.status === "authenticated" ||
           authState.status === "pending_approval" ||
           authState.status === "rejected" ||
-          authState.status === "suspended" ||
-          (authState.status === "error" &&
-            authState.user)
+          authState.status === "suspended"
         ) {
           router.replace(
             authState.status === "authenticated" && safeNext
@@ -289,22 +294,14 @@ export default function AuthPage() {
 
       const safeNext = getSafeNextPath();
 
-      if (
-        authState.status === "authenticated" ||
-        (authState.status === "error" &&
-          authState.user)
-      ) {
+      if (authState.status === "authenticated") {
         setSuccess("Login successful. Redirecting...");
 
         await new Promise((resolve) =>
           setTimeout(resolve, 150),
         );
 
-        router.replace(
-          authState.status === "authenticated" && safeNext
-            ? safeNext
-            : "/",
-        );
+        router.replace(safeNext || "/");
         return;
       }
 
@@ -431,9 +428,9 @@ export default function AuthPage() {
       return;
     }
 
-    if (cleanUsername.length < 3) {
+    if (!isValidUsername(cleanUsername)) {
       setError(
-        "Username must contain at least 3 characters.",
+        "Username must be 3-32 characters and contain only lowercase letters, numbers, dots, underscores, or hyphens.",
       );
       return;
     }
@@ -453,7 +450,7 @@ export default function AuthPage() {
 
     try {
       const redirectTo =
-        `${window.location.origin}/register`;
+        `${window.location.origin}/auth/confirm?next=%2Fregister`;
 
       const {
         data,
@@ -495,6 +492,28 @@ export default function AuthPage() {
        */
       const authState =
         await resolveCurrentAuthState();
+
+      if (authState.status === "platform_admin") {
+        router.replace("/admin/dashboard");
+        return;
+      }
+
+      if (authState.status === "inactive_membership") {
+        await logout();
+        setError(
+          authState.message ??
+            "Your user account has been deactivated. Please contact your business administrator.",
+        );
+        return;
+      }
+
+      if (authState.status === "error") {
+        setError(
+          authState.message ??
+            "Unable to verify your account right now. Please sign in again.",
+        );
+        return;
+      }
 
       const safeNext = getSafeNextPath();
 
@@ -558,7 +577,7 @@ export default function AuthPage() {
 
     try {
       const redirectTo =
-        `${window.location.origin}/auth/reset-password`;
+        `${window.location.origin}/auth/confirm?type=recovery&next=%2Fauth%2Freset-password`;
 
       const { error: resetError } =
         await supabase.auth.resetPasswordForEmail(
@@ -804,15 +823,6 @@ export default function AuthPage() {
                 </button>
               </>
             )}
-
-            <div className="mt-5">
-              <a
-                href="/register"
-                className="text-sm font-medium text-slate-600 hover:text-slate-900"
-              >
-                Complete Business Registration
-              </a>
-            </div>
           </div>
         </section>
 

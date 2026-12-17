@@ -6,9 +6,15 @@ import {
 } from "@/app/lib/supabase/server";
 import {
   buildRateLimitHeaders,
+  buildRateLimitKey,
   checkRateLimit,
-  getClientIp,
 } from "@/app/lib/security/rate-limit";
+import {
+  assertSameOriginRequest,
+  logSafeServerError,
+  mergePrivateApiHeaders,
+  rejectUnexpectedFields,
+} from "@/app/lib/security/request-guard";
 import {
   isBusinessSubscriptionActive,
   isValidUuid,
@@ -23,24 +29,39 @@ function errorResponse(
   status: number,
   headers?: Record<string, string>,
 ) {
-  return NextResponse.json({ error: message }, { status, headers });
+  return NextResponse.json(
+    { error: message },
+    { status, headers: mergePrivateApiHeaders(headers) },
+  );
 }
 
 export async function POST(request: NextRequest) {
   try {
+    const originCheck = assertSameOriginRequest(request);
+    if (!originCheck.ok) {
+      return errorResponse(originCheck.error, originCheck.status);
+    }
+
     const authResult = await getVerifiedServerUser(request);
     if (!authResult.ok) {
       return errorResponse(authResult.error, authResult.status);
     }
 
     const rateResult = await checkRateLimit(
-      `${authResult.user.id}:${getClientIp(request)}`,
-      { namespace: "marketplace-conversations", limit: 30, windowMs: 5 * 60_000 },
+      buildRateLimitKey({ userId: authResult.user.id, request }),
+      {
+        namespace: "marketplace-conversations",
+        limit: 30,
+        windowMs: 5 * 60_000,
+        sensitive: true,
+      },
     );
     if (!rateResult.allowed) {
       return errorResponse(
-        "Too many conversation requests. Please wait a few minutes and try again.",
-        429,
+        rateResult.backend === "unavailable"
+          ? "Rate-limit protection is temporarily unavailable. Please try again shortly."
+          : "Too many conversation requests. Please wait a few minutes and try again.",
+        rateResult.backend === "unavailable" ? 503 : 429,
         buildRateLimitHeaders(rateResult),
       );
     }
@@ -48,6 +69,11 @@ export async function POST(request: NextRequest) {
     const parsedBody = await parseJsonBodyWithLimit(request, 8 * 1024);
     if (!parsedBody.ok) {
       return errorResponse(parsedBody.error, parsedBody.status);
+    }
+
+    const fieldCheck = rejectUnexpectedFields(parsedBody.data, ["listingId"]);
+    if (!fieldCheck.ok) {
+      return errorResponse(fieldCheck.error, fieldCheck.status);
     }
 
     const listingId = parsedBody.data.listingId;
@@ -63,7 +89,7 @@ export async function POST(request: NextRequest) {
       .eq("id", listingId)
       .maybeSingle();
     if (listingError) {
-      console.error("Marketplace conversation listing lookup failed:", listingError);
+      logSafeServerError("Marketplace conversation listing lookup failed", listingError);
       return errorResponse("Unable to verify the listing.", 500);
     }
     if (!listing || !listing.is_published) {
@@ -76,14 +102,12 @@ export async function POST(request: NextRequest) {
       .eq("id", listing.business_id)
       .maybeSingle();
     if (businessError) {
-      console.error("Marketplace conversation business lookup failed:", businessError);
+      logSafeServerError("Marketplace conversation business lookup failed", businessError);
       return errorResponse("Unable to verify seller eligibility.", 500);
     }
+    // Uniform 404 avoids disclosing whether a hidden/expired listing exists.
     if (!isBusinessSubscriptionActive(business)) {
-      return errorResponse(
-        "This seller is not currently eligible for Marketplace messaging.",
-        403,
-      );
+      return errorResponse("This listing is not available for messaging.", 404);
     }
 
     const { data: existing, error: existingError } = await adminClient
@@ -93,31 +117,34 @@ export async function POST(request: NextRequest) {
       .eq("buyer_user_id", authResult.user.id)
       .maybeSingle();
     if (existingError) {
-      console.error("Marketplace conversation lookup failed:", existingError);
+      logSafeServerError("Marketplace conversation lookup failed", existingError);
       return errorResponse("Unable to load the conversation.", 500);
     }
     if (existing) {
       return NextResponse.json(
         { conversationId: existing.id },
-        { headers: buildRateLimitHeaders(rateResult) },
+        { headers: mergePrivateApiHeaders(buildRateLimitHeaders(rateResult)) },
       );
     }
 
-    const { data: buyerOwner, error: buyerOwnerError } = await adminClient
+    // Block any active member of the seller business (owner or employee) from messaging their own shop.
+    const { data: sameBusinessMember, error: sameBusinessMemberError } = await adminClient
       .from("business_members")
       .select("business_id,status")
       .eq("business_id", listing.business_id)
       .eq("user_id", authResult.user.id)
-      .eq("role", "owner")
       .eq("active", true)
       .maybeSingle();
-    if (buyerOwnerError) {
-      console.error("Marketplace buyer ownership lookup failed:", buyerOwnerError);
+    if (sameBusinessMemberError) {
+      logSafeServerError(
+        "Marketplace buyer membership lookup failed",
+        sameBusinessMemberError,
+      );
       return errorResponse("Unable to verify the buyer account.", 500);
     }
-    if (buyerOwner && (buyerOwner.status ?? "active") === "active") {
+    if (sameBusinessMember && (sameBusinessMember.status ?? "active") === "active") {
       return errorResponse(
-        "Business owners cannot start conversations with their own listings.",
+        "Members of a business cannot start conversations with their own listings.",
         403,
       );
     }
@@ -132,7 +159,7 @@ export async function POST(request: NextRequest) {
       .order("user_id", { ascending: true })
       .limit(5);
     if (sellerError) {
-      console.error("Marketplace seller lookup failed:", sellerError);
+      logSafeServerError("Marketplace seller lookup failed", sellerError);
       return errorResponse("Unable to verify the seller.", 500);
     }
     const seller = (sellers ?? []).find(
@@ -164,13 +191,16 @@ export async function POST(request: NextRequest) {
       .select("id")
       .maybeSingle();
     if (insertError) {
-      console.error("Marketplace conversation creation failed:", insertError);
+      logSafeServerError("Marketplace conversation creation failed", insertError);
       return errorResponse("Unable to start a conversation.", 500);
     }
     if (inserted) {
       return NextResponse.json(
         { conversationId: inserted.id },
-        { status: 201, headers: buildRateLimitHeaders(rateResult) },
+        {
+          status: 201,
+          headers: mergePrivateApiHeaders(buildRateLimitHeaders(rateResult)),
+        },
       );
     }
 
@@ -181,15 +211,15 @@ export async function POST(request: NextRequest) {
       .eq("buyer_user_id", authResult.user.id)
       .maybeSingle();
     if (concurrentError || !concurrent) {
-      console.error("Marketplace conversation race lookup failed:", concurrentError);
+      logSafeServerError("Marketplace conversation race lookup failed", concurrentError);
       return errorResponse("Unable to retrieve the conversation.", 500);
     }
     return NextResponse.json(
       { conversationId: concurrent.id },
-      { headers: buildRateLimitHeaders(rateResult) },
+      { headers: mergePrivateApiHeaders(buildRateLimitHeaders(rateResult)) },
     );
   } catch (error) {
-    console.error("POST /api/marketplace/conversations error:", error);
+    logSafeServerError("POST /api/marketplace/conversations error", error);
     return errorResponse("Unexpected server error.", 500);
   }
 }

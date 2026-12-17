@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - develop
+      - dev
+      - "phase/**"
+      - "feat/**"
+      - "fix/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Test, Typecheck, Lint & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Strict local-only placeholders for Next.js static build verification.
+      # Never connect CI to production Supabase, never run migrations, and never deploy.
+      NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_placeholder_not_real
+      PG_SKIP_LIVE_DB_TESTS: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run automated security and unit tests
+        run: npm run test
+
+      - name: Run database safety guardrails (skip live local DB)
+        run: npm run test:db
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: ESLint check
+        run: npx eslint .
+
+      - name: Production build check (no deploy)
+        run: npm run build

@@ -19,9 +19,9 @@ function walkFiles(dir, results = []) {
   return results;
 }
 
-test("all 6 pre-existing migrations are preserved and 3 ordered Phase A Part 2 migrations exist", () => {
+test("all 13 ordered production migrations are preserved (historical 1-10 and Part 2.7 11-13)", () => {
   const migDir = path.join(ROOT, "supabase/migrations");
-  const files = fs.readdirSync(migDir).sort();
+  const files = fs.readdirSync(migDir).filter((f) => f.endsWith(".sql")).sort();
 
   const expected = [
     "20261001000000_baseline_core_schema.sql",
@@ -33,11 +33,48 @@ test("all 6 pre-existing migrations are preserved and 3 ordered Phase A Part 2 m
     "20261201100000_phase_a_part2_helpers_and_rls_hardening.sql",
     "20261201110000_phase_a_part2_financial_stock_and_onboarding_hardening.sql",
     "20261201120000_phase_a_part2_marketplace_and_storage_hardening.sql",
+    "20261204100000_part2_5_timezone_privileges_and_status_hardening.sql",
+    "20261213120000_part2_7_hosted_upgrade_reconciliation.sql",
+    "20261213140000_part2_7_review_corrections.sql",
+    "20261213160000_part2_7_protect_business_admin_role_guc.sql",
   ];
 
   for (const name of expected) {
     assert.ok(files.includes(name), `Missing expected migration: ${name}`);
   }
+});
+
+test("Migrations 10-13 (Part 2.5 & Part 2.7) enforce timezone safety, fail-closed RLS audit, base-unit sales, and role-GUC trigger hardening", () => {
+  const m10 = readText("supabase/migrations/20261204100000_part2_5_timezone_privileges_and_status_hardening.sql");
+  const m11 = readText("supabase/migrations/20261213120000_part2_7_hosted_upgrade_reconciliation.sql");
+  const m12 = readText("supabase/migrations/20261213140000_part2_7_review_corrections.sql");
+  const m13 = readText("supabase/migrations/20261213160000_part2_7_protect_business_admin_role_guc.sql");
+
+  // Part 2.5 timezone default standardization and MVCC-safe Marketplace visibility
+  assert.match(m10, /set default pg_catalog\.now\(\)/i);
+  assert.match(m10, /products_finite_bounds_chk/);
+
+  // Part 2.7 reconciliation resets all 14 tables via $priv_reset$ and re-grants least-privilege access
+  assert.match(m11, /revoke all on table %I\.%I from public, anon, authenticated/);
+  assert.match(m11, /\('public', 'sales'\)/);
+  assert.match(m11, /\('public', 'stock_movements'\)/);
+  assert.match(m11, /\('public', 'expenses'\)/);
+  assert.match(m11, /grant select on table public\.sales to authenticated;/);
+  assert.match(m11, /grant select on table public\.stock_movements to authenticated;/);
+  assert.match(m11, /grant select on table public\.expenses to authenticated;/);
+  assert.match(m11, /grant update \(name\) on table public\.businesses to authenticated;/);
+
+  // Part 2.7 review corrections enforce fail-closed RLS check & base-unit stock movement fix
+  assert.match(m12, /sale_items_unit_factor_positive_chk/);
+  assert.match(m12, /relrowsecurity/i);
+  assert.match(m12, /create or replace function public\.record_sale\(/i);
+
+  // Part 2.7 final role-GUC hardening on private.protect_business_admin_fields()
+  const m13CodeOnly = m13.replace(/--.*$/gm, "");
+  assert.match(m13CodeOnly, /create or replace function private\.protect_business_admin_fields\(\)/i);
+  assert.match(m13CodeOnly, /pg_catalog\.current_setting\('role', true\)/);
+  assert.match(m13CodeOnly, /using errcode = '42501'/);
+  assert.equal(/security\s+definer/i.test(m13CodeOnly), false, "Migration 13 protect_business_admin_fields must remain SECURITY INVOKER");
 });
 
 test("Migration chain dependency order & function return-type conflicts are repaired without DROP CASCADE", () => {
@@ -169,21 +206,39 @@ test("API routes enforce server-verified auth, active business status, safe erro
 
 test("Client product edit does not send stale quantity, and sales do not send client unit_price", () => {
   const addProductPage = readText("app/products/add/page.tsx");
-  const editSection = addProductPage.slice(
-    addProductPage.indexOf("EDIT MODE"),
-    addProductPage.indexOf("const existingCfg ="),
+  const editStart = addProductPage.indexOf("EDIT MODE");
+  const editEnd = addProductPage.indexOf("const existingCfg =", editStart);
+  assert.ok(
+    editStart >= 0 && editEnd > editStart,
+    "Expected EDIT MODE update block to exist in app/products/add/page.tsx",
   );
+  const editSection = addProductPage.slice(editStart, editEnd);
+  assert.match(editSection, /\.from\("products"\)/);
+  assert.match(editSection, /\.update\(/);
   assert.equal(editSection.includes("quantity:"), false, "Product edit update must not overwrite stock quantity");
 
   const salesNewPage = readText("app/sales/new/page.tsx");
-  const recordSaleCall = salesNewPage.slice(
-    salesNewPage.indexOf("const items = cart.map("),
-    salesNewPage.indexOf('supabase.rpc(\n        "record_sale"') > -1
-      ? salesNewPage.indexOf("setCart([]);")
-      : salesNewPage.indexOf("setCart([]);"),
+  const newSaleStart = salesNewPage.indexOf("const items = cart.map(");
+  const newSaleEnd = salesNewPage.indexOf("setCart([]);", newSaleStart);
+  assert.ok(
+    newSaleStart >= 0 && newSaleEnd > newSaleStart,
+    "Expected record_sale call window to exist in app/sales/new/page.tsx",
   );
-  assert.equal(recordSaleCall.includes("unit_price:"), false, "record_sale client should not send client-controlled unit_price");
+  const recordSaleCall = salesNewPage.slice(newSaleStart, newSaleEnd);
+  assert.match(recordSaleCall, /"record_sale"/);
+  assert.equal(recordSaleCall.includes("unit_price:"), false, "record_sale client (sales/new) must not send client-controlled unit_price");
   assert.match(recordSaleCall, /p_idempotency_key/);
+
+  const salesPage = readText("app/sales/page.tsx");
+  const singleSaleStart = salesPage.indexOf('"record_sale"');
+  const singleSaleEnd = salesPage.indexOf('setQuantity("");', singleSaleStart);
+  assert.ok(
+    singleSaleStart >= 0 && singleSaleEnd > singleSaleStart,
+    "Expected record_sale call window to exist in app/sales/page.tsx",
+  );
+  const singleSaleCall = salesPage.slice(singleSaleStart, singleSaleEnd);
+  assert.equal(singleSaleCall.includes("unit_price:"), false, "record_sale client (sales) must not send client-controlled unit_price");
+  assert.match(singleSaleCall, /p_idempotency_key/);
 });
 
 test("Server-only secrets remain strictly isolated from client bundles", () => {
@@ -209,9 +264,14 @@ test("Server-only secrets remain strictly isolated from client bundles", () => {
 test("proxy.ts enforces server-side auth on private pages while keeping public routes accessible", () => {
   const proxySource = readText("proxy.ts");
   assert.match(proxySource, /supabase\.auth\.getUser\(\)/);
-  assert.match(proxySource, /"/);
+  assert.match(proxySource, /pathname\s*===\s*"\/"/);
+  assert.match(proxySource, /"\/products"/);
+  assert.match(proxySource, /"\/sales"/);
+  assert.match(proxySource, /"\/expenses"/);
+  assert.match(proxySource, /"\/admin\/dashboard"/);
   assert.match(proxySource, /"\/marketplace\/messages"/);
   assert.match(proxySource, /"\/marketplace"/);
   assert.match(proxySource, /"\/auth"/);
+  assert.match(proxySource, /"\/auth\/reset-password"/);
   assert.equal(proxySource.includes("getSession("), false, "proxy.ts must not trust getSession() for server identity");
 });

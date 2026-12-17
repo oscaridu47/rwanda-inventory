@@ -59,13 +59,15 @@ export default function MarketplaceConversationPage() {
       .from("marketplace_messages")
       .select("id,conversation_id,sender_user_id,body,created_at,read_at")
       .eq("conversation_id", params.conversationId)
-      .order("created_at", { ascending: true })
-      .limit(500);
+      .order("created_at", { ascending: false })
+      .limit(100);
     if (messagesError) throw messagesError;
+
+    const chronologicalMessages = ((messageData ?? []) as Message[]).reverse();
 
     setConversation(conversationData);
     setListingTitle(listingData?.product_name ?? "Marketplace listing");
-    setMessages((messageData ?? []) as Message[]);
+    setMessages(chronologicalMessages);
 
     // Privacy-conscious participant display name via controlled RPC (no direct profile leak)
     const { data: safeLabel } = await supabase.rpc(
@@ -165,14 +167,29 @@ export default function MarketplaceConversationPage() {
     setSending(true);
     setError("");
     try {
-      const { error: sendError } = await supabase
-        .from("marketplace_messages")
-        .insert({
-          conversation_id: conversation.id,
-          sender_user_id: userId,
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      if (!token) {
+        throw new Error("Your session has expired. Please sign in again.");
+      }
+
+      const response = await fetch("/api/marketplace/messages", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          conversationId: conversation.id,
           body: cleanBody,
-        });
-      if (sendError) throw sendError;
+        }),
+      });
+      const result = (await response.json().catch(() => ({}))) as {
+        error?: string;
+      };
+      if (!response.ok) {
+        throw new Error(result.error || "Message could not be sent.");
+      }
       setBody("");
       await loadConversation();
     } catch (cause) {

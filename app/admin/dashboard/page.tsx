@@ -13,6 +13,7 @@ import {
   resolveCurrentAuthState,
 } from "@/app/lib/auth";
 
+import { logout } from "@/app/lib/auth";
 import { supabase } from "@/app/lib/supabase";
 
 type BusinessStatus =
@@ -312,7 +313,7 @@ export default function AdminDashboardPage() {
     setError("");
 
     try {
-      await supabase.auth.signOut();
+      await logout();
     } finally {
       router.replace("/auth");
     }

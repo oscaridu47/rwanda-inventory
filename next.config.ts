@@ -1,14 +1,14 @@
 import type { NextConfig } from "next";
-import { buildSecurityHeaders } from "./app/lib/security/headers";
+import { buildStaticSecurityHeaders } from "./app/lib/security/headers";
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
   async headers() {
-    const securityHeaders = buildSecurityHeaders({
-      supabaseUrl:
-        process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL,
+    // Static security headers apply globally (including /_next/static assets).
+    // Per-request nonce Content-Security-Policy headers are generated in proxy.ts
+    // so there is never a conflicting dual-CSP policy on HTML documents.
+    const securityHeaders = buildStaticSecurityHeaders({
       isDevelopment: process.env.NODE_ENV !== "production",
-      reportOnly: process.env.CSP_REPORT_ONLY === "true",
     });
 
     return [

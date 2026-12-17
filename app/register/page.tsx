@@ -73,6 +73,28 @@ export default function RegisterPage() {
           return;
         }
 
+        if (authState.status === "subscription_expired") {
+          router.replace("/subscription");
+          return;
+        }
+
+        if (authState.status === "inactive_membership") {
+          await logout();
+          if (!cancelled) {
+            router.replace("/auth");
+          }
+          return;
+        }
+
+        if (authState.status === "error") {
+          setError(
+            authState.message ??
+              "Unable to verify your account right now. Please refresh and try again.",
+          );
+          setLoading(false);
+          return;
+        }
+
         /*
          * If this authenticated user already belongs to an
          * existing business, redirect them directly to the
@@ -82,9 +104,7 @@ export default function RegisterPage() {
           authState.status === "authenticated" ||
           authState.status === "pending_approval" ||
           authState.status === "rejected" ||
-          authState.status === "suspended" ||
-          (authState.status === "error" &&
-            authState.user)
+          authState.status === "suspended"
         ) {
           router.replace("/");
           return;

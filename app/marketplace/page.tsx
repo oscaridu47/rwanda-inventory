@@ -68,6 +68,15 @@ function displayError(error: unknown): string {
     : "The marketplace request could not be completed.";
 }
 
+async function readFileHeaderBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.slice(0, 256).arrayBuffer());
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 1) {
+    binary += String.fromCharCode(bytes[index]);
+  }
+  return window.btoa(binary);
+}
+
 export default function MarketplacePage() {
   const [user, setUser] = useState<User | null>(null);
   const [signedInUserId, setSignedInUserId] = useState<string | null>(null);
@@ -340,22 +349,72 @@ export default function MarketplacePage() {
         throw new Error("Your session expired. Sign in again before uploading media.");
       }
 
-      const payload = new FormData();
-      payload.set("listingId", listingId);
-      payload.set("file", item.file);
-      payload.set("kind", item.kind);
-      const response = await fetch("/api/marketplace/media", {
+      const headerBase64 = await readFileHeaderBase64(item.file);
+
+      // Step 1: Request server-authorized signed direct-to-Storage upload URL
+      const prepareResponse = await fetch("/api/marketplace/media", {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-        body: payload,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          action: "prepare",
+          listingId,
+          kind: item.kind,
+          fileSize: item.file.size,
+          headerBase64,
+        }),
       });
-      const result = (await response.json()) as {
+      const prepared = (await prepareResponse.json().catch(() => ({}))) as {
+        error?: string;
+        mediaId?: string;
+        objectPath?: string;
+        token?: string;
+        contentType?: string;
+      };
+      if (
+        !prepareResponse.ok ||
+        !prepared.mediaId ||
+        !prepared.objectPath ||
+        !prepared.token ||
+        !prepared.contentType
+      ) {
+        throw new Error(prepared.error || "Unable to authorize media upload.");
+      }
+
+      // Step 2: Upload binary directly to Supabase Storage (bypasses serverless body cap)
+      const { error: storageUploadError } = await supabase.storage
+        .from("marketplace-media")
+        .uploadToSignedUrl(prepared.objectPath, prepared.token, item.file, {
+          contentType: prepared.contentType,
+        });
+      if (storageUploadError) {
+        throw new Error(storageUploadError.message || "Direct media upload failed.");
+      }
+
+      // Step 3: Server re-verifies stored magic bytes & size and registers DB metadata
+      const finalizeResponse = await fetch("/api/marketplace/media", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          action: "finalize",
+          listingId,
+          mediaId: prepared.mediaId,
+          objectPath: prepared.objectPath,
+          kind: item.kind,
+        }),
+      });
+      const result = (await finalizeResponse.json().catch(() => ({}))) as {
         error?: string;
         media?: unknown;
         signedUrl?: string;
       };
-      if (!response.ok) {
-        throw new Error(result.error || "Media upload failed.");
+      if (!finalizeResponse.ok) {
+        throw new Error(result.error || "Media upload could not be finalized.");
       }
       const uploadedMedia = parseMarketplaceMedia(result.media);
       if (!uploadedMedia) {
@@ -486,7 +545,7 @@ export default function MarketplacePage() {
         `/api/marketplace/media?id=${encodeURIComponent(item.id)}`,
         { method: "DELETE", headers: { Authorization: `Bearer ${token}` } },
       );
-      const result = (await response.json()) as { error?: string };
+      const result = (await response.json().catch(() => ({}))) as { error?: string };
       if (!response.ok) throw new Error(result.error || "Unable to remove media.");
       setMedia((items) => items.filter((mediaItem) => mediaItem.id !== item.id));
     } catch (error) {
@@ -509,7 +568,7 @@ export default function MarketplacePage() {
         `/api/marketplace/listings/${encodeURIComponent(listing.id)}`,
         { method: "DELETE", headers: { Authorization: `Bearer ${token}` } },
       );
-      const result = (await response.json()) as { error?: string };
+      const result = (await response.json().catch(() => ({}))) as { error?: string };
       if (!response.ok) {
         throw new Error(result.error || "Unable to remove the listing.");
       }

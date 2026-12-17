@@ -2,6 +2,12 @@ export type RateLimitConfig = {
   namespace: string;
   limit: number;
   windowMs: number;
+  /**
+   * When true, a configured distributed backend outage or explicit
+   * RATE_LIMIT_REQUIRE_DISTRIBUTED=true fails closed instead of silently
+   * bypassing distributed limits.
+   */
+  sensitive?: boolean;
 };
 
 export type RateLimitResult = {
@@ -10,7 +16,8 @@ export type RateLimitResult = {
   remaining: number;
   resetAtMs: number;
   retryAfterSeconds: number;
-  backend: "upstash" | "memory";
+  backend: "upstash" | "memory" | "unavailable";
+  degraded?: boolean;
 };
 
 type MemoryEntry = {
@@ -18,11 +25,25 @@ type MemoryEntry = {
   resetAtMs: number;
 };
 
+const MAX_MEMORY_ENTRIES = 5000;
 const memoryStore = new Map<string, MemoryEntry>();
 let warnedProductionMemoryFallback = false;
 
-function pruneExpiredMemoryEntries(nowMs: number): void {
-  if (memoryStore.size < 2000) {
+const UPSTASH_ATOMIC_LIMIT_SCRIPT = `
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+  ttl = tonumber(ARGV[1])
+end
+return {count, ttl}
+`.trim();
+
+function pruneMemoryStore(nowMs: number): void {
+  if (memoryStore.size < MAX_MEMORY_ENTRIES) {
     return;
   }
 
@@ -31,31 +52,126 @@ function pruneExpiredMemoryEntries(nowMs: number): void {
       memoryStore.delete(key);
     }
   }
+
+  // Hard cap: evict oldest keys first (Map preserves insertion order) to prevent memory DoS.
+  while (memoryStore.size >= MAX_MEMORY_ENTRIES) {
+    const oldestKey = memoryStore.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    memoryStore.delete(oldestKey);
+  }
 }
 
+function sanitizeIpToken(raw: string | null | undefined): string | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) {
+    return null;
+  }
+  // Accept IPv4, IPv6, or bracketed/mapped addresses only (no spaces or control chars).
+  if (!/^[0-9a-fA-F:.]+$/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Extracts client IP strictly from trusted hosting-platform headers:
+ * - Vercel sets `x-vercel-forwarded-for` at the edge (cannot be forged by clients).
+ * - Cloudflare sets `cf-connecting-ip` at the edge.
+ * - Vercel / reverse proxies set `x-real-ip`.
+ * Arbitrary client-spoofable `x-forwarded-for` is NOT trusted in production so
+ * attackers cannot rotate headers to bypass rate limits.
+ */
 export function getClientIp(request: Request): string {
-  const forwardedFor = request.headers.get("x-forwarded-for");
-  if (forwardedFor) {
-    const first = forwardedFor.split(",")[0]?.trim();
+  const vercelForwarded = request.headers.get("x-vercel-forwarded-for");
+  if (vercelForwarded) {
+    const first = sanitizeIpToken(vercelForwarded.split(",")[0]);
     if (first) {
-      return first.slice(0, 64);
+      return first;
     }
   }
 
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) {
-    return realIp.slice(0, 64);
+  const cfIp = sanitizeIpToken(request.headers.get("cf-connecting-ip"));
+  if (cfIp) {
+    return cfIp;
   }
 
-  return "unknown";
+  const realIp = sanitizeIpToken(request.headers.get("x-real-ip"));
+  if (realIp) {
+    return realIp;
+  }
+
+  if (process.env.NODE_ENV !== "production") {
+    const devForwarded = request.headers.get("x-forwarded-for");
+    if (devForwarded) {
+      const first = sanitizeIpToken(devForwarded.split(",")[0]);
+      if (first) {
+        return first;
+      }
+    }
+  }
+
+  return "untrusted-ip";
+}
+
+/**
+ * Builds a tamper-resistant rate-limit key:
+ * - Authenticated routes key strictly on verified `userId` so rotating IP headers
+ *   can never bypass per-user limits and unrelated users behind shared NAT are unaffected.
+ * - Unauthenticated routes fall back to the platform-verified client IP.
+ */
+export function buildRateLimitKey(options: {
+  userId?: string | null;
+  request?: Request;
+}): string {
+  const userId = options.userId?.trim();
+  if (userId) {
+    return `user:${userId.slice(0, 64)}`;
+  }
+  const ip = options.request ? getClientIp(options.request) : "untrusted-ip";
+  return `ip:${ip}`;
+}
+
+export type UpstashConfigValidation =
+  | { configured: true; restUrl: string; restToken: string }
+  | { configured: false; reason: "missing" | "invalid_url" };
+
+/**
+ * Validates Upstash Redis REST configuration without ever exposing secret values.
+ */
+export function validateUpstashConfig(
+  env: Record<string, string | undefined> = process.env,
+): UpstashConfigValidation {
+  const restUrl = env.UPSTASH_REDIS_REST_URL?.trim() ?? "";
+  const restToken = env.UPSTASH_REDIS_REST_TOKEN?.trim() ?? "";
+
+  if (!restUrl || !restToken) {
+    return { configured: false, reason: "missing" };
+  }
+
+  try {
+    const parsed = new URL(restUrl);
+    if (parsed.protocol !== "https:") {
+      return { configured: false, reason: "invalid_url" };
+    }
+  } catch {
+    return { configured: false, reason: "invalid_url" };
+  }
+
+  return { configured: true, restUrl, restToken };
 }
 
 function checkMemoryRateLimit(
   bucketKey: string,
   config: RateLimitConfig,
   nowMs: number,
+  degraded: boolean = false,
 ): RateLimitResult {
-  pruneExpiredMemoryEntries(nowMs);
+  pruneMemoryStore(nowMs);
 
   const existing = memoryStore.get(bucketKey);
   if (!existing || existing.resetAtMs <= nowMs) {
@@ -68,6 +184,7 @@ function checkMemoryRateLimit(
       resetAtMs,
       retryAfterSeconds: Math.ceil(config.windowMs / 1000),
       backend: "memory",
+      degraded,
     };
   }
 
@@ -85,6 +202,7 @@ function checkMemoryRateLimit(
     resetAtMs: existing.resetAtMs,
     retryAfterSeconds,
     backend: "memory",
+    degraded,
   };
 }
 
@@ -96,7 +214,7 @@ async function checkUpstashRateLimit(
   restToken: string,
 ): Promise<RateLimitResult | null> {
   try {
-    const endpoint = `${restUrl.replace(/\/+$/, "")}/pipeline`;
+    const endpoint = restUrl.replace(/\/+$/, "");
     const response = await fetch(endpoint, {
       method: "POST",
       headers: {
@@ -104,8 +222,11 @@ async function checkUpstashRateLimit(
         "Content-Type": "application/json",
       },
       body: JSON.stringify([
-        ["INCR", bucketKey],
-        ["PTTL", bucketKey],
+        "EVAL",
+        UPSTASH_ATOMIC_LIMIT_SCRIPT,
+        "1",
+        bucketKey,
+        String(config.windowMs),
       ]),
       cache: "no-store",
     });
@@ -114,46 +235,57 @@ async function checkUpstashRateLimit(
       return null;
     }
 
-    const payload = (await response.json()) as Array<{ result?: unknown }>;
-    const count = Number(payload?.[0]?.result ?? 0);
-    let pttl = Number(payload?.[1]?.result ?? -1);
+    const payload = (await response.json()) as { result?: unknown };
+    const tuple = Array.isArray(payload?.result) ? payload.result : null;
+    const count = Number(tuple?.[0] ?? 0);
+    const pttl = Number(tuple?.[1] ?? config.windowMs);
 
     if (!Number.isFinite(count) || count <= 0) {
       return null;
     }
 
-    if (!Number.isFinite(pttl) || pttl < 0) {
-      pttl = config.windowMs;
-      await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${restToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify([["PEXPIRE", bucketKey, String(config.windowMs)]]),
-        cache: "no-store",
-      });
-    }
+    const safePttl =
+      Number.isFinite(pttl) && pttl > 0 ? pttl : config.windowMs;
+    const resetAtMs = nowMs + safePttl;
 
-    const resetAtMs = nowMs + pttl;
     return {
       allowed: count <= config.limit,
       limit: config.limit,
       remaining: Math.max(0, config.limit - count),
       resetAtMs,
-      retryAfterSeconds: Math.max(1, Math.ceil(pttl / 1000)),
+      retryAfterSeconds: Math.max(1, Math.ceil(safePttl / 1000)),
       backend: "upstash",
+      degraded: false,
     };
   } catch {
     return null;
   }
 }
 
+function buildFailClosedResult(
+  config: RateLimitConfig,
+  nowMs: number,
+): RateLimitResult {
+  const retryAfterSeconds = Math.max(5, Math.min(60, Math.ceil(config.windowMs / 1000)));
+  return {
+    allowed: false,
+    limit: config.limit,
+    remaining: 0,
+    resetAtMs: nowMs + retryAfterSeconds * 1000,
+    retryAfterSeconds,
+    backend: "unavailable",
+    degraded: true,
+  };
+}
+
 /**
  * Distributed-ready rate limiter:
- * - Uses Upstash Redis REST when UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN
- *   are configured (recommended for multi-instance production deployments).
- * - Falls back to process-local memory for development, tests, or single-instance hosts.
+ * - Uses atomic Lua EVAL on Upstash Redis REST when UPSTASH_REDIS_REST_URL and
+ *   UPSTASH_REDIS_REST_TOKEN are configured.
+ * - Fails closed on sensitive endpoints when a configured distributed backend errors
+ *   or when RATE_LIMIT_REQUIRE_DISTRIBUTED=true is enabled without Redis configured.
+ * - Falls back to a hard-capped, bounded process-local store in dev/test or
+ *   single-instance hosts with explicit degradation signaling.
  */
 export async function checkRateLimit(
   identifier: string,
@@ -163,31 +295,48 @@ export async function checkRateLimit(
   const safeId = identifier.trim().slice(0, 128) || "anonymous";
   const bucketKey = `rl:${config.namespace}:${safeId}`;
 
-  const upstashUrl = process.env.UPSTASH_REDIS_REST_URL?.trim();
-  const upstashToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  const upstashConfig = validateUpstashConfig();
+  const requireDistributed =
+    process.env.RATE_LIMIT_REQUIRE_DISTRIBUTED?.trim().toLowerCase() === "true";
 
-  if (upstashUrl && upstashToken) {
+  if (upstashConfig.configured) {
     const distributedResult = await checkUpstashRateLimit(
       bucketKey,
       config,
       nowMs,
-      upstashUrl,
-      upstashToken,
+      upstashConfig.restUrl,
+      upstashConfig.restToken,
     );
     if (distributedResult) {
       return distributedResult;
     }
-  } else if (
-    process.env.NODE_ENV === "production" &&
-    !warnedProductionMemoryFallback
-  ) {
+
+    if (config.sensitive || requireDistributed) {
+      console.error(
+        `[rate-limit] Distributed Upstash check failed for sensitive namespace "${config.namespace}"; failing closed.`,
+      );
+      return buildFailClosedResult(config, nowMs);
+    }
+
+    return checkMemoryRateLimit(bucketKey, config, nowMs, true);
+  }
+
+  if (requireDistributed && config.sensitive) {
+    console.error(
+      `[rate-limit] Distributed rate limiter required for "${config.namespace}" but UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN are not configured; failing closed.`,
+    );
+    return buildFailClosedResult(config, nowMs);
+  }
+
+  const isProd = process.env.NODE_ENV === "production";
+  if (isProd && !warnedProductionMemoryFallback) {
     warnedProductionMemoryFallback = true;
     console.warn(
-      "[rate-limit] UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN not configured; using process-local memory fallback (not shared across multiple server instances).",
+      "[rate-limit] UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN not configured; using bounded process-local fallback (not shared across serverless instances).",
     );
   }
 
-  return checkMemoryRateLimit(bucketKey, config, nowMs);
+  return checkMemoryRateLimit(bucketKey, config, nowMs, isProd);
 }
 
 export function buildRateLimitHeaders(result: RateLimitResult): Record<string, string> {
@@ -206,4 +355,5 @@ export function buildRateLimitHeaders(result: RateLimitResult): Record<string, s
 
 export function resetMemoryRateLimiterForTests(): void {
   memoryStore.clear();
+  warnedProductionMemoryFallback = false;
 }

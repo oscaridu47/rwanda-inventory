@@ -5,9 +5,14 @@ import {
 } from "@/app/lib/supabase/server";
 import {
   buildRateLimitHeaders,
+  buildRateLimitKey,
   checkRateLimit,
-  getClientIp,
 } from "@/app/lib/security/rate-limit";
+import {
+  assertSameOriginRequest,
+  logSafeServerError,
+  mergePrivateApiHeaders,
+} from "@/app/lib/security/request-guard";
 import {
   isBusinessSubscriptionActive,
   isValidUuid,
@@ -23,7 +28,10 @@ function errorResponse(
   status: number,
   headers?: Record<string, string>,
 ) {
-  return NextResponse.json({ error: message }, { status, headers });
+  return NextResponse.json(
+    { error: message },
+    { status, headers: mergePrivateApiHeaders(headers) },
+  );
 }
 
 export async function DELETE(
@@ -31,6 +39,11 @@ export async function DELETE(
   context: { params: Promise<{ listingId: string }> },
 ) {
   try {
+    const originCheck = assertSameOriginRequest(request);
+    if (!originCheck.ok) {
+      return errorResponse(originCheck.error, originCheck.status);
+    }
+
     const { listingId } = await context.params;
     if (!isValidUuid(listingId)) {
       return errorResponse("A valid listing ID is required.", 400);
@@ -42,13 +55,20 @@ export async function DELETE(
     }
 
     const rateResult = await checkRateLimit(
-      `${authResult.user.id}:${getClientIp(request)}`,
-      { namespace: "marketplace-listings-write", limit: 20, windowMs: 5 * 60_000 },
+      buildRateLimitKey({ userId: authResult.user.id, request }),
+      {
+        namespace: "marketplace-listings-write",
+        limit: 20,
+        windowMs: 5 * 60_000,
+        sensitive: true,
+      },
     );
     if (!rateResult.allowed) {
       return errorResponse(
-        "Too many listing modification requests. Please try again later.",
-        429,
+        rateResult.backend === "unavailable"
+          ? "Rate-limit protection is temporarily unavailable. Please try again shortly."
+          : "Too many listing modification requests. Please try again later.",
+        rateResult.backend === "unavailable" ? 503 : 429,
         buildRateLimitHeaders(rateResult),
       );
     }
@@ -61,7 +81,7 @@ export async function DELETE(
       .eq("id", listingId)
       .maybeSingle();
     if (listingError) {
-      console.error("Marketplace listing deletion lookup failed:", listingError);
+      logSafeServerError("Marketplace listing deletion lookup failed", listingError);
       return errorResponse("Unable to load the listing.", 500);
     }
     if (!listing) {
@@ -78,14 +98,15 @@ export async function DELETE(
       .eq("active", true)
       .maybeSingle();
     if (membershipError) {
-      console.error("Marketplace listing deletion membership lookup failed:", membershipError);
+      logSafeServerError(
+        "Marketplace listing deletion membership lookup failed",
+        membershipError,
+      );
       return errorResponse("Unable to verify business ownership.", 500);
     }
+    // Uniform 404 prevents unauthorized callers from enumerating hidden listing IDs.
     if (!membership || (membership.status ?? "active") !== "active") {
-      return errorResponse(
-        "Only an active business owner can remove this listing.",
-        403,
-      );
+      return errorResponse("Listing was not found.", 404);
     }
 
     const { data: business, error: businessError } = await adminClient
@@ -94,7 +115,10 @@ export async function DELETE(
       .eq("id", listing.business_id)
       .maybeSingle();
     if (businessError) {
-      console.error("Marketplace listing deletion business lookup failed:", businessError);
+      logSafeServerError(
+        "Marketplace listing deletion business lookup failed",
+        businessError,
+      );
       return errorResponse("Unable to verify business eligibility.", 500);
     }
     if (!isBusinessSubscriptionActive(business)) {
@@ -110,24 +134,13 @@ export async function DELETE(
       .eq("listing_id", listing.id)
       .eq("business_id", listing.business_id);
     if (mediaError) {
-      console.error("Marketplace listing deletion media lookup failed:", mediaError);
+      logSafeServerError("Marketplace listing deletion media lookup failed", mediaError);
       return errorResponse("Unable to load listing media.", 500);
     }
 
-    const objectPaths = (media ?? []).map((item) => item.object_path);
-    if (objectPaths.length > 0) {
-      const { error: storageError } = await adminClient.storage
-        .from(BUCKET)
-        .remove(objectPaths);
-      if (storageError) {
-        console.error("Marketplace listing deletion storage cleanup failed:", storageError);
-        return errorResponse(
-          "Listing media could not be removed. The listing was not deleted.",
-          500,
-        );
-      }
-    }
-
+    // Delete the listing row first via server-authorized adminClient (scoped to verified
+    // business_id) so a partial Storage failure never leaves a live listing with broken media
+    // and direct client DELETE can remain revoked at the database layer.
     const { data: deleted, error: deleteError } = await adminClient
       .from("marketplace_listings")
       .delete()
@@ -136,19 +149,29 @@ export async function DELETE(
       .select("id")
       .maybeSingle();
     if (deleteError || !deleted) {
-      console.error("Marketplace listing metadata deletion failed:", deleteError);
-      return errorResponse(
-        "Listing media was removed but the listing could not be deleted. Retry once; contact support if it persists.",
-        500,
-      );
+      logSafeServerError("Marketplace listing metadata deletion failed", deleteError);
+      return errorResponse("The listing could not be deleted. Please try again.", 500);
+    }
+
+    const objectPaths = (media ?? []).map((item) => item.object_path);
+    if (objectPaths.length > 0) {
+      const { error: storageError } = await adminClient.storage
+        .from(BUCKET)
+        .remove(objectPaths);
+      if (storageError) {
+        logSafeServerError(
+          "Marketplace listing deletion storage cleanup warning",
+          storageError,
+        );
+      }
     }
 
     return NextResponse.json(
       { success: true },
-      { headers: buildRateLimitHeaders(rateResult) },
+      { headers: mergePrivateApiHeaders(buildRateLimitHeaders(rateResult)) },
     );
   } catch (error) {
-    console.error("DELETE /api/marketplace/listings/[listingId] error:", error);
+    logSafeServerError("DELETE /api/marketplace/listings/[listingId] error", error);
     return errorResponse("Unexpected server error.", 500);
   }
 }

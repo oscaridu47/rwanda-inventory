@@ -53,10 +53,11 @@ export default function MarketplaceMessagesPage() {
       async function load() {
         setError("");
         try {
+          // Rely on PostgreSQL RLS to return all conversations where the user is
+          // the buyer OR an active owner of the seller business (supports multi-owner shops).
           const { data, error: queryError } = await supabase
             .from("marketplace_conversations")
             .select("id,listing_id,buyer_user_id,seller_user_id,last_message_at")
-            .or(`buyer_user_id.eq.${currentUserId},seller_user_id.eq.${currentUserId}`)
             .order("last_message_at", { ascending: false })
             .limit(100);
           if (queryError) throw queryError;
@@ -175,7 +176,7 @@ export default function MarketplaceMessagesPage() {
         ) : (
           <div className="space-y-3">
             {conversations.map((conversation) => {
-              const isSeller = conversation.seller_user_id === authUserId;
+              const isSeller = conversation.buyer_user_id !== authUserId;
               const listing = listingNames[conversation.listing_id];
               return (
                 <Link

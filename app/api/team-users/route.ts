@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   getAllPermissions,
+  getPermissions,
   type Permission,
 } from "../../lib/permissions";
 import {
@@ -9,9 +10,15 @@ import {
 } from "../../lib/supabase/server";
 import {
   buildRateLimitHeaders,
+  buildRateLimitKey,
   checkRateLimit,
-  getClientIp,
 } from "../../lib/security/rate-limit";
+import {
+  assertSameOriginRequest,
+  logSafeServerError,
+  mergePrivateApiHeaders,
+  rejectUnexpectedFields,
+} from "../../lib/security/request-guard";
 import {
   evaluateBusinessEligibility,
   isValidEmail,
@@ -74,8 +81,30 @@ function jsonError(
 ) {
   return NextResponse.json(
     { error: message },
-    { status, headers: extraHeaders },
+    { status, headers: mergePrivateApiHeaders(extraHeaders) },
   );
+}
+
+function validateExplicitPermissions(
+  value: unknown,
+): { ok: true; permissions: Permission[] } | { ok: false; error: string } {
+  if (!Array.isArray(value)) {
+    return { ok: false, error: "Permissions must be an array of permission keys." };
+  }
+
+  const allowed = new Set(getAllPermissions() as Permission[]);
+  const cleaned: Permission[] = [];
+
+  for (const item of value) {
+    if (typeof item !== "string" || !allowed.has(item as Permission)) {
+      return { ok: false, error: "Request contains an invalid permission value." };
+    }
+    if (!cleaned.includes(item as Permission)) {
+      cleaned.push(item as Permission);
+    }
+  }
+
+  return { ok: true, permissions: cleaned };
 }
 
 function normalizePermissions(value: unknown): Permission[] {
@@ -137,7 +166,7 @@ async function resolveCallerMembership(
   const { data, error } = await query;
 
   if (error) {
-    console.error("Failed to load caller business membership:", error);
+    logSafeServerError("team-users caller membership lookup failed", error);
     return {
       ok: false,
       error: "Unable to verify your business membership.",
@@ -186,7 +215,7 @@ async function ensureBusinessIsActive(
     .maybeSingle();
 
   if (error) {
-    console.error("Failed to verify business status:", error);
+    logSafeServerError("team-users business eligibility lookup failed", error);
     return {
       ok: false,
       error: "Unable to verify your business status.",
@@ -220,7 +249,7 @@ async function loadProfiles(userIds: string[]): Promise<Map<string, Profile>> {
     .in("id", userIds);
 
   if (error) {
-    console.error("Failed to load employee profiles:", error);
+    logSafeServerError("team-users profiles lookup failed", error);
     return map;
   }
 
@@ -273,13 +302,15 @@ export async function GET(request: NextRequest) {
     }
 
     const rateResult = await checkRateLimit(
-      `${authResult.user.id}:${getClientIp(request)}`,
+      buildRateLimitKey({ userId: authResult.user.id, request }),
       { namespace: "team-users-read", limit: 60, windowMs: 60_000 },
     );
     if (!rateResult.allowed) {
       return jsonError(
-        "Too many requests. Please wait a moment and try again.",
-        429,
+        rateResult.backend === "unavailable"
+          ? "Rate-limit protection is temporarily unavailable. Please try again shortly."
+          : "Too many requests. Please wait a moment and try again.",
+        rateResult.backend === "unavailable" ? 503 : 429,
         buildRateLimitHeaders(rateResult),
       );
     }
@@ -302,9 +333,11 @@ export async function GET(request: NextRequest) {
       return jsonError(businessStatus.error, businessStatus.status);
     }
 
+    const callerPermissions = normalizePermissions(membership.permissions);
     const allowedToView =
       membership.role === "owner" ||
-      normalizePermissions(membership.permissions).includes("accounts.view");
+      callerPermissions.includes("accounts.view") ||
+      callerPermissions.includes("accounts.manage");
 
     if (!allowedToView) {
       return jsonError(
@@ -321,7 +354,7 @@ export async function GET(request: NextRequest) {
       .order("created_at", { ascending: true });
 
     if (membersError) {
-      console.error("GET /api/team-users query error:", membersError);
+      logSafeServerError("GET /api/team-users query error", membersError);
       return jsonError("Failed to load employee accounts.", 500);
     }
 
@@ -334,10 +367,10 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(
       { employees },
-      { headers: buildRateLimitHeaders(rateResult) },
+      { headers: mergePrivateApiHeaders(buildRateLimitHeaders(rateResult)) },
     );
   } catch (error) {
-    console.error("GET /api/team-users unexpected error:", error);
+    logSafeServerError("GET /api/team-users unexpected error", error);
     return jsonError("Failed to load employee accounts.", 500);
   }
 }
@@ -351,19 +384,31 @@ export async function POST(request: NextRequest) {
   let createdProfile = false;
 
   try {
+    const originCheck = assertSameOriginRequest(request);
+    if (!originCheck.ok) {
+      return jsonError(originCheck.error, originCheck.status);
+    }
+
     const authResult = await getVerifiedServerUser(request);
     if (!authResult.ok) {
       return jsonError(authResult.error, authResult.status);
     }
 
     const rateResult = await checkRateLimit(
-      `${authResult.user.id}:${getClientIp(request)}`,
-      { namespace: "team-users-write", limit: 20, windowMs: 60_000 },
+      buildRateLimitKey({ userId: authResult.user.id, request }),
+      {
+        namespace: "team-users-write",
+        limit: 20,
+        windowMs: 60_000,
+        sensitive: true,
+      },
     );
     if (!rateResult.allowed) {
       return jsonError(
-        "Too many team-management requests. Please wait a moment and try again.",
-        429,
+        rateResult.backend === "unavailable"
+          ? "Rate-limit protection is temporarily unavailable. Please try again shortly."
+          : "Too many team-management requests. Please wait a moment and try again.",
+        rateResult.backend === "unavailable" ? 503 : 429,
         buildRateLimitHeaders(rateResult),
       );
     }
@@ -373,6 +418,19 @@ export async function POST(request: NextRequest) {
       return jsonError(parsedBody.error, parsedBody.status);
     }
     const body = parsedBody.data;
+
+    const fieldCheck = rejectUnexpectedFields(body, [
+      "businessId",
+      "name",
+      "username",
+      "email",
+      "password",
+      "role",
+      "permissions",
+    ]);
+    if (!fieldCheck.ok) {
+      return jsonError(fieldCheck.error, fieldCheck.status);
+    }
 
     const requestedBusinessId =
       typeof body.businessId === "string" ? body.businessId.trim() : "";
@@ -414,7 +472,6 @@ export async function POST(request: NextRequest) {
       typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     const password = typeof body.password === "string" ? body.password : "";
     const role = body.role;
-    const permissions = normalizePermissions(body.permissions);
 
     if (!name) {
       return jsonError("Employee name is required.", 400);
@@ -447,17 +504,31 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    let permissions: Permission[];
+    if (
+      Object.prototype.hasOwnProperty.call(body, "permissions") &&
+      body.permissions !== undefined
+    ) {
+      const permissionCheck = validateExplicitPermissions(body.permissions);
+      if (!permissionCheck.ok) {
+        return jsonError(permissionCheck.error, 400);
+      }
+      permissions = permissionCheck.permissions;
+    } else {
+      permissions = getPermissions(role);
+    }
+
     const supabaseAdmin = createAdminSupabaseClient();
 
     const { data: existingUsername, error: usernameError } = await supabaseAdmin
       .from("profiles")
       .select("id")
-      .ilike("username", username)
+      .eq("username", username)
       .limit(1)
       .maybeSingle();
 
     if (usernameError) {
-      console.error("POST /api/team-users username check error:", usernameError);
+      logSafeServerError("POST /api/team-users username check error", usernameError);
       return jsonError("Failed to check username availability.", 500);
     }
 
@@ -477,7 +548,7 @@ export async function POST(request: NextRequest) {
       });
 
     if (authError || !authData.user) {
-      console.error("POST /api/team-users auth create error:", authError);
+      logSafeServerError("POST /api/team-users auth create error", authError);
       const isDuplicateEmail =
         authError?.message?.toLowerCase().includes("already") ||
         authError?.status === 422;
@@ -505,7 +576,7 @@ export async function POST(request: NextRequest) {
     });
 
     if (profileError) {
-      console.error("POST /api/team-users profile insert error:", profileError);
+      logSafeServerError("POST /api/team-users profile insert error", profileError);
       await supabaseAdmin.auth.admin.deleteUser(createdAuthUserId);
       createdAuthUserId = null;
       return jsonError("Failed to create employee profile.", 500);
@@ -527,8 +598,8 @@ export async function POST(request: NextRequest) {
       .single();
 
     if (membershipError || !newMembership) {
-      console.error(
-        "POST /api/team-users membership insert error:",
+      logSafeServerError(
+        "POST /api/team-users membership insert error",
         membershipError,
       );
       if (createdProfile) {
@@ -551,7 +622,10 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(
       { employee },
-      { status: 201, headers: buildRateLimitHeaders(rateResult) },
+      {
+        status: 201,
+        headers: mergePrivateApiHeaders(buildRateLimitHeaders(rateResult)),
+      },
     );
   } catch (error) {
     if (createdAuthUserId) {
@@ -567,11 +641,11 @@ export async function POST(request: NextRequest) {
           .eq("id", createdAuthUserId);
         await supabaseAdmin.auth.admin.deleteUser(createdAuthUserId);
       } catch (cleanupError) {
-        console.error("Employee creation rollback error:", cleanupError);
+        logSafeServerError("Employee creation rollback error", cleanupError);
       }
     }
 
-    console.error("POST /api/team-users unexpected error:", error);
+    logSafeServerError("POST /api/team-users unexpected error", error);
     return jsonError("Failed to create employee account.", 500);
   }
 }
@@ -583,19 +657,31 @@ export async function POST(request: NextRequest) {
  */
 export async function PATCH(request: NextRequest) {
   try {
+    const originCheck = assertSameOriginRequest(request);
+    if (!originCheck.ok) {
+      return jsonError(originCheck.error, originCheck.status);
+    }
+
     const authResult = await getVerifiedServerUser(request);
     if (!authResult.ok) {
       return jsonError(authResult.error, authResult.status);
     }
 
     const rateResult = await checkRateLimit(
-      `${authResult.user.id}:${getClientIp(request)}`,
-      { namespace: "team-users-write", limit: 30, windowMs: 60_000 },
+      buildRateLimitKey({ userId: authResult.user.id, request }),
+      {
+        namespace: "team-users-write",
+        limit: 30,
+        windowMs: 60_000,
+        sensitive: true,
+      },
     );
     if (!rateResult.allowed) {
       return jsonError(
-        "Too many team-management requests. Please wait a moment and try again.",
-        429,
+        rateResult.backend === "unavailable"
+          ? "Rate-limit protection is temporarily unavailable. Please try again shortly."
+          : "Too many team-management requests. Please wait a moment and try again.",
+        rateResult.backend === "unavailable" ? 503 : 429,
         buildRateLimitHeaders(rateResult),
       );
     }
@@ -605,6 +691,17 @@ export async function PATCH(request: NextRequest) {
       return jsonError(parsedBody.error, parsedBody.status);
     }
     const body = parsedBody.data;
+
+    const fieldCheck = rejectUnexpectedFields(body, [
+      "id",
+      "businessId",
+      "active",
+      "permissions",
+      "role",
+    ]);
+    if (!fieldCheck.ok) {
+      return jsonError(fieldCheck.error, fieldCheck.status);
+    }
 
     const requestedBusinessId =
       typeof body.businessId === "string" && body.businessId.trim()
@@ -670,7 +767,7 @@ export async function PATCH(request: NextRequest) {
       .maybeSingle();
 
     if (targetError) {
-      console.error("PATCH /api/team-users target lookup error:", targetError);
+      logSafeServerError("PATCH /api/team-users target lookup error", targetError);
       return jsonError("Failed to find employee account.", 500);
     }
 
@@ -698,10 +795,11 @@ export async function PATCH(request: NextRequest) {
     }
 
     if (Object.prototype.hasOwnProperty.call(body, "permissions")) {
-      if (!Array.isArray(body.permissions)) {
-        return jsonError("Permissions must be an array.", 400);
+      const permissionCheck = validateExplicitPermissions(body.permissions);
+      if (!permissionCheck.ok) {
+        return jsonError(permissionCheck.error, 400);
       }
-      updates.permissions = normalizePermissions(body.permissions);
+      updates.permissions = permissionCheck.permissions;
     }
 
     if (isEmployeeRole(body.role)) {
@@ -725,8 +823,47 @@ export async function PATCH(request: NextRequest) {
       .single();
 
     if (updateError || !updatedMember) {
-      console.error("PATCH /api/team-users update error:", updateError);
+      logSafeServerError("PATCH /api/team-users update error", updateError);
       return jsonError("Failed to update employee account.", 500);
+    }
+
+    // Keep profiles.active/status consistent when the employee has no other active business.
+    if (typeof updates.active === "boolean") {
+      if (updates.active) {
+        const { error: reactivateProfileError } = await supabaseAdmin
+          .from("profiles")
+          .update({ active: true, status: "active" })
+          .eq("id", employeeId)
+          .eq("business_id", callerMembership.business_id);
+        if (reactivateProfileError) {
+          logSafeServerError(
+            "PATCH /api/team-users profile reactivation sync error",
+            reactivateProfileError,
+          );
+        }
+      } else {
+        const { data: otherActiveMemberships } = await supabaseAdmin
+          .from("business_members")
+          .select("id")
+          .eq("user_id", employeeId)
+          .eq("active", true)
+          .eq("status", "active")
+          .limit(1);
+
+        if (!otherActiveMemberships || otherActiveMemberships.length === 0) {
+          const { error: deactivateProfileError } = await supabaseAdmin
+            .from("profiles")
+            .update({ active: false, status: "inactive" })
+            .eq("id", employeeId)
+            .eq("business_id", callerMembership.business_id);
+          if (deactivateProfileError) {
+            logSafeServerError(
+              "PATCH /api/team-users profile deactivation sync error",
+              deactivateProfileError,
+            );
+          }
+        }
+      }
     }
 
     const { data: profile } = await supabaseAdmin
@@ -742,10 +879,10 @@ export async function PATCH(request: NextRequest) {
           (profile as Profile | null) ?? null,
         ),
       },
-      { headers: buildRateLimitHeaders(rateResult) },
+      { headers: mergePrivateApiHeaders(buildRateLimitHeaders(rateResult)) },
     );
   } catch (error) {
-    console.error("PATCH /api/team-users unexpected error:", error);
+    logSafeServerError("PATCH /api/team-users unexpected error", error);
     return jsonError("Failed to update employee account.", 500);
   }
 }
@@ -762,19 +899,31 @@ export async function PATCH(request: NextRequest) {
  */
 export async function DELETE(request: NextRequest) {
   try {
+    const originCheck = assertSameOriginRequest(request);
+    if (!originCheck.ok) {
+      return jsonError(originCheck.error, originCheck.status);
+    }
+
     const authResult = await getVerifiedServerUser(request);
     if (!authResult.ok) {
       return jsonError(authResult.error, authResult.status);
     }
 
     const rateResult = await checkRateLimit(
-      `${authResult.user.id}:${getClientIp(request)}`,
-      { namespace: "team-users-write", limit: 20, windowMs: 60_000 },
+      buildRateLimitKey({ userId: authResult.user.id, request }),
+      {
+        namespace: "team-users-write",
+        limit: 20,
+        windowMs: 60_000,
+        sensitive: true,
+      },
     );
     if (!rateResult.allowed) {
       return jsonError(
-        "Too many team-management requests. Please wait a moment and try again.",
-        429,
+        rateResult.backend === "unavailable"
+          ? "Rate-limit protection is temporarily unavailable. Please try again shortly."
+          : "Too many team-management requests. Please wait a moment and try again.",
+        rateResult.backend === "unavailable" ? 503 : 429,
         buildRateLimitHeaders(rateResult),
       );
     }
@@ -825,7 +974,7 @@ export async function DELETE(request: NextRequest) {
       .maybeSingle();
 
     if (targetError) {
-      console.error("DELETE /api/team-users target lookup error:", targetError);
+      logSafeServerError("DELETE /api/team-users target lookup error", targetError);
       return jsonError("Failed to find employee account.", 500);
     }
 
@@ -848,8 +997,8 @@ export async function DELETE(request: NextRequest) {
       .eq("business_id", callerMembership.business_id);
 
     if (memberDeleteError) {
-      console.error(
-        "DELETE /api/team-users membership delete error:",
+      logSafeServerError(
+        "DELETE /api/team-users membership delete error",
         memberDeleteError,
       );
       return jsonError(
@@ -865,6 +1014,7 @@ export async function DELETE(request: NextRequest) {
       .select("business_id")
       .eq("user_id", employeeId)
       .eq("active", true)
+      .eq("status", "active")
       .order("created_at", { ascending: true })
       .limit(1);
 
@@ -877,8 +1027,8 @@ export async function DELETE(request: NextRequest) {
       .eq("business_id", callerMembership.business_id);
 
     if (profileUpdateError) {
-      console.error(
-        "DELETE /api/team-users profile business_id cleanup error:",
+      logSafeServerError(
+        "DELETE /api/team-users profile business_id cleanup error",
         profileUpdateError,
       );
     }
@@ -889,10 +1039,10 @@ export async function DELETE(request: NextRequest) {
         removedUserId: employeeId,
         businessId: callerMembership.business_id,
       },
-      { headers: buildRateLimitHeaders(rateResult) },
+      { headers: mergePrivateApiHeaders(buildRateLimitHeaders(rateResult)) },
     );
   } catch (error) {
-    console.error("DELETE /api/team-users unexpected error:", error);
+    logSafeServerError("DELETE /api/team-users unexpected error", error);
     return jsonError("Failed to remove employee from your business.", 500);
   }
 }

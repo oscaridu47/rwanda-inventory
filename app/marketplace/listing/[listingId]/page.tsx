@@ -13,6 +13,7 @@ import {
   type MarketplaceListing,
   type MarketplaceMedia,
 } from "@/app/lib/marketplace";
+import { isValidUuid } from "@/app/lib/security/validation";
 import { supabase } from "@/app/lib/supabase";
 
 type DisplayMedia = MarketplaceMedia & { url: string };
@@ -32,6 +33,10 @@ export default function MarketplaceListingPage() {
     let cancelled = false;
     void (async () => {
       try {
+        if (!isValidUuid(params.listingId)) {
+          if (!cancelled) setError("This listing is unavailable.");
+          return;
+        }
         const { data: authData } = await supabase.auth.getUser();
         const verifiedAuthUser = authData.user ?? null;
         let currentUser: User | null = null;
@@ -103,7 +108,7 @@ export default function MarketplaceListingPage() {
         },
         body: JSON.stringify({ listingId: listing?.id }),
       });
-      const result = (await response.json()) as {
+      const result = (await response.json().catch(() => ({}))) as {
         conversationId?: string;
         error?: string;
       };
@@ -119,8 +124,12 @@ export default function MarketplaceListingPage() {
   }
 
   const activeMedia = media[selected];
-  const ownListing =
-    Boolean(listing && viewer?.role === "owner" && viewer.businessId === listing.business_id);
+  const ownListing = Boolean(
+    listing && viewer?.role === "owner" && viewer.businessId === listing.business_id,
+  );
+  const sameBusinessMember = Boolean(
+    listing && viewer?.businessId && viewer.businessId === listing.business_id,
+  );
 
   return (
     <main className="min-h-screen bg-slate-50">
@@ -174,7 +183,7 @@ export default function MarketplaceListingPage() {
                 <Link href={`/marketplace/business/${listing.business_id}`} className="mt-2 inline-block text-lg font-bold text-slate-900 hover:text-emerald-800">{listing.seller_business_name} →</Link>
               </div>
               {error && <p role="alert" className="mt-5 rounded-xl bg-red-50 p-3 text-sm text-red-800">{error}</p>}
-              {listing.is_published && !ownListing ? (
+              {listing.is_published && !sameBusinessMember ? (
                 <>
                   <button type="button" disabled={contacting} onClick={() => void contactSeller()} className="mt-7 w-full rounded-full bg-emerald-800 px-6 py-3.5 font-bold text-white hover:bg-emerald-900 disabled:opacity-60">
                     {contacting ? "Opening conversation..." : "Contact seller"}
@@ -185,7 +194,7 @@ export default function MarketplaceListingPage() {
                 <p className="mt-7 rounded-xl bg-slate-100 p-4 text-sm text-slate-600">
                   {ownListing && !listing.is_published
                     ? "This listing is hidden from public visitors."
-                    : "You cannot contact yourself about your own listing."}
+                    : "Members of a business cannot start a buyer conversation with their own listing."}
                 </p>
               )}
             </section>
